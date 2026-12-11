@@ -1,0 +1,164 @@
+#pragma once
+
+#include "OrtMinApi.h"
+#include <opencv2/core.hpp>
+
+#include <cstdint>
+#include <list>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace kinema {
+
+enum class ModelKind : int {
+    Subject = 0,   // BiRefNet / RMBG / ISNet / U2Net
+    Depth = 1,     // Depth Anything 3 / Depth Anything V2
+    Panoptic = 2   // EoMT-S COCO Panoptic 640 (People, Sky, Vehicles, Animals, Foliage, Foreground, Background)
+};
+
+enum class PanopticTarget : int {
+    People = 0,
+    Sky = 1,
+    ForegroundThings = 2,
+    Vehicles = 3,
+    Animals = 4,
+    FoliageNature = 5,
+    BackgroundStuff = 6
+};
+
+enum class ComputeBackend : int {
+    AutoBest = 0,   // CUDA -> WebGPU -> CPU
+    CudaOnly = 1,   // CUDA (falls back to WebGPU/CPU if unavailable)
+    WebGpuOnly = 2, // WebGPU (falls back to CPU if unavailable)
+    CpuOnly = 3
+};
+
+struct InferenceRequest {
+    ModelKind kind = ModelKind::Subject;
+    PanopticTarget panopticTarget = PanopticTarget::People;
+    ComputeBackend backend = ComputeBackend::AutoBest;
+    std::string modelsDir;
+    std::string customModelFile;
+    int depthLongSide = 504; // 364 (Fast), 504 (Balanced), 644 (High)
+    bool skyToFar = true;
+    int frameIndex = 0;
+    int frameStride = 1;     // 1 = every frame, 2 = every 2nd frame, 3 = every 3rd frame
+    bool useDiskCache = false;
+};
+
+struct InferenceOutput {
+    cv::Mat matte32f;        // Model-resolution CV_32FC1 in [0..1]
+    bool ok = false;
+    bool fromCache = false;
+    std::string provider;
+    std::string modelName;
+    std::string error;
+};
+
+// Shared process-wide AI engine + cross-plugin RAM/Disk cache.
+// All Kinema OFX plugins share one instance so stacking Mask/DOF/Relight/Haze
+// runs AI inference only ONCE per frame!
+class KinemaCore {
+public:
+    static KinemaCore& instance();
+
+    // Default user models directory (auto-detects ~/.local/share/kinema/models, ~/.cache/greycard/models, etc.)
+    static std::string defaultModelsDir();
+
+    // Resolve .onnx model path from custom file override or models folder scan (depth 2).
+    static std::string resolveModelPath(ModelKind kind, const std::string& modelsDir, const std::string& customFile);
+
+    // Launch native Linux folder or .onnx file picker (kdialog with zenity fallback).
+    static std::string openLinuxPicker(bool pickDirectory, const std::string& startDir);
+
+    // Compute fast perceptual thumbnail hash of a frame (distinguishes clips while staying stable per frame).
+    static uint64_t computeFrameHash(const cv::Mat& luma32f);
+
+    // Verify & pre-load model, returning human-readable status.
+    bool verifyModel(const InferenceRequest& req, std::string& outStatus);
+
+    // Unload all active ORT sessions (frees VRAM/RAM cleanly).
+    void unloadAllSessions();
+
+    // Clear shared RAM cache (and optionally disk cache).
+    void clearCache(bool alsoClearDisk = false);
+
+    size_t ramCacheSize() const;
+
+    // Fetch matte from shared cache or run ONNX inference. Thread-safe.
+    InferenceOutput getOrInfer(const cv::Mat& rgb32f, const cv::Mat& luma32f, const InferenceRequest& req);
+
+    // Motion-adaptive temporal blend using adjacent cached frames in shared cache.
+    cv::Mat temporalBlendCached(const InferenceRequest& req, const std::string& modelSig,
+                                int frameIdx, const cv::Mat& curMatte32f, float strength);
+
+    // Build deterministic cache signature for a request.
+    static std::string buildSignature(const InferenceRequest& req, const std::string& resolvedPath);
+
+private:
+    KinemaCore() = default;
+    ~KinemaCore();
+
+    KinemaCore(const KinemaCore&) = delete;
+    KinemaCore& operator=(const KinemaCore&) = delete;
+
+    struct LoadedSession {
+        OrtSession* session = nullptr;
+        std::string modelPath;
+        ComputeBackend requestedBackend = ComputeBackend::AutoBest;
+        std::string activeProvider;
+        std::string inputName;
+        ONNXTensorElementDataType inputElemType = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+        std::vector<int64_t> inputDims;
+        std::vector<std::string> outputNames;
+    };
+
+    bool ensureRuntimeLocked(std::string& outErr);
+    void releaseSessionObjLocked(LoadedSession& s);
+    LoadedSession* getOrCreateSessionLocked(const std::string& modelPath, ComputeBackend backend, std::string& outErr);
+
+    bool runSessionLocked(LoadedSession& s, const cv::Mat& rgb32f, const InferenceRequest& req,
+                          cv::Mat& outMatte32f, std::string& outErr);
+
+    // Shared RAM + optional disk cache helpers
+    bool cacheGet(const std::string& sig, int frameIdx, uint64_t frameHash, cv::Mat& outMatte32f, bool useDisk);
+    void cachePut(const std::string& sig, int frameIdx, uint64_t frameHash, const cv::Mat& matte32f, bool useDisk);
+    static std::string diskCacheDir();
+    static std::string diskCacheFile(const std::string& sig, int frameIdx, uint64_t frameHash);
+
+    static std::string expandHome(const std::string& path);
+    static std::string pluginBinaryDir();
+    static uint16_t floatToHalf(float f);
+    static float halfToFloat(uint16_t h);
+
+    // Runtime & sessions lock
+    mutable std::mutex ortMutex_;
+    void* dawnHandle_ = nullptr;
+    void* cudaProvHandle_ = nullptr;
+    void* ortHandle_ = nullptr;
+    OrtMinApi api_{};
+    OrtEnv* env_ = nullptr;
+    OrtMemoryInfo* cpuMemInfo_ = nullptr;
+    OrtAllocator* defaultAlloc_ = nullptr;
+    std::string ortVersion_;
+    bool hasCuda_ = false;
+    bool hasWebGPU_ = false;
+
+    // Keep up to 2 warm sessions (e.g. Depth + Subject simultaneously)
+    std::list<LoadedSession> sessions_;
+
+    // Shared RAM LRU matte cache (key = sig + frameIdx)
+    struct CacheEntry {
+        std::string key;
+        uint64_t frameHash = 0;
+        cv::Mat matte8u;
+    };
+    mutable std::mutex cacheMutex_;
+    size_t maxRamEntries_ = 800;
+    std::list<CacheEntry> ramLru_;
+    std::unordered_map<std::string, std::list<CacheEntry>::iterator> ramMap_;
+};
+
+} // namespace kinema

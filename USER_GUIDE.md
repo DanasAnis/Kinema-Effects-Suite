@@ -1,0 +1,85 @@
+# Kinema User Guide & Cinema Finishing Workflows
+
+This guide covers how to get the cleanest, most filmic results from the **Kinema** OpenFX bundle inside **Lightworks** (and other OpenFX hosts).
+
+---
+
+## 1. Core Setup Checklist (Lightworks)
+
+1. **Set GPU Precision to 16-bit or 32-bit Float:**
+   Go to **Project (top-left) → Video → Output → GPU precision → 16-bit floating point** (or **32-bit floating point**). This preserves smooth highlight roll-off, atmospheric gradients, and subtle shadow separation between Kinema and your color grade.
+2. **Point Kinema to Your Models Folder Once:**
+   Apply any Kinema effect, click **Browse Models Folder…**, and select the folder containing your `.onnx` files (e.g. `da3-metric-large.onnx`, `eomt-s-coco-panoptic-640.onnx`, `birefnet`).
+3. **Always Pair Kinema With Your Host's Color Grading Tools:**
+   Kinema creates *physical 3D lighting, optical depth, atmosphere, and highlight behavior* — your Lightworks **Colour Correction / Curves / LUT** nodes supply the creative color palette, contrast, and shot-to-shot matching.
+
+---
+
+## 2. Recommended Node Routing Recipes
+
+### Recipe A — The Signature Cinema Look (`3D Relight` + `Kinema Look` + Lightworks Grade)
+```text
+Source Clip
+  → (Optional: Color Debanding if 8-bit footage)
+  → Kinema 3D Relight         (sculpt subtle directional or rim light)
+  → Kinema Look               (3D depth atmosphere + highlight bloom + 35mm halation)
+  → Lightworks Colour / LUT   (final contrast, hue balance, film print palette)
+```
+**Why this order works so well:**
+- **`Kinema 3D Relight`** adds subtle 3D key/rim wrap onto real geometry *before* atmosphere and grading — try `Directional` or `Rim / Backlight` at modest `Light Intensity (0.35–0.75)` with high `Surface Wrap Softness (0.60–0.85)` so it feels like a soft studio source rather than a harsh spotlight.
+- **`Kinema Look`** builds naturally on top of the relit scene:
+  - Keep `Near Clear Zone` around `0.15–0.30` so your foreground subject stays crisp and contrasty.
+  - Use `Haze Density (0.20–0.45)` + `Light Scatter Mix (0.45–0.75)` so bright windows, practical lamps, and skies glow organically through the air.
+  - Pair `Highlight Bloom (0.35–0.70)` with **`35mm Warm Halation (0.15–0.40)`** and `Filmic Highlight Roll-Off (0.60–0.80)` to soften harsh digital highlights into an organic cinema shoulder.
+  - Turn on **`Protect People (AI EoMT-S)`** when you want heavier fog or darker background exposure behind a talking subject while keeping skin and clothing clean.
+- **Lightworks Colour Correction / LUT** at the end ties the sculpted light, atmospheric depth, and highlight glow into one cohesive graded image.
+- *Bonus:* Because `Kinema 3D Relight` and `Kinema Look` share the same `KinemaCore` depth cache, **Depth Anything 3 runs only once per frame** for the whole stack!
+
+---
+
+### Recipe B — Subtle Figure-Ground Separation (`Kinema Subject Accent`)
+Sharp binary cutouts on video can reveal slight outline seams on hair or fast motion — **subtlety is the secret** to making `Kinema Subject Accent` invisible and cinematic:
+- Leave **`Subject Detection`** on **`AI 3D Depth (Near = Subject)`** (default) for the smoothest, most natural spatial rolloff without hard silhouette edges, or switch to **`AI People (EoMT-S)`** when you need strict person isolation against a close wall.
+- Keep **`Edge Feather`** at **`4–10 px`** and **`Guided Edge Snap`** at **`0.60–0.75`**.
+- Use gentle separation values:
+  - `Subject Exposure`: `+0.10 to +0.25 EV`, `Subject Warmth`: `+0.05 to +0.12`, `Subject Clarity`: `0.10 to 0.25`
+  - `Background Exposure`: `-0.35 to -0.80 EV`, `Background Temperature`: `-0.15 to -0.35` (cooler background makes warm skin pop effortlessly!), `Background Saturation`: `0.75 to 0.90`.
+- Use **`View Mode → Split Before / After`** to verify it looks like natural lighting rather than a cutout.
+
+---
+
+### Recipe C — Cinema Rack Focus & Shallow Depth of Field (`Kinema Lens DOF`)
+- **Manual Focus Distance (Recommended for Precision & Smoothness):**
+  1. Switch **`View Mode`** → **`Focus Plane Overlay (Green = Sharp)`**.
+  2. Drag **`Focus Distance (0=Near, 1=Far)`** until your subject glows green.
+  3. Adjust **`Depth of Field Width`** so the whole face/body stays cleanly inside the green zone (avoid making the slice too thin, which exaggerates depth edges).
+  4. Enable keyframes on **`Focus Distance`** to animate silky, zero-hunting **Rack Focus** pulls between foreground and background!
+  5. Switch back to **`Final Optical DOF`**, set **`Aperture Blur (px)`** (`10–24 px`), add **`Bokeh Specular Bloom (0.5–1.0)`** for glowing background highlights, or set **`Anamorphic Oval Squeeze`** to `0.60–0.75` for classic anamorphic oval bokeh.
+- **Auto-Focus Point Mode:**
+  - Best for slow-moving subjects where you want the focus plane to track a point (`Focus Point X/Y`).
+  - Raise **`Auto-Focus Anti-Hunt Smooth`** (`0.80–0.92`) to prevent focus breathing if the reticle crosses a silhouette edge, and check the yellow focus reticle inside **`Focus Plane Overlay`**.
+
+---
+
+## 3. Performance & Smooth Editing Workflow
+
+AI depth and segmentation models are computationally heavy, so combining a few settings makes editing dramatically smoother:
+
+1. **While Rough-Editing / Dialing In Looks:**
+   - Set **`Depth Resolution`** → **`Fast (364px)`** (guided edge snapping still locks depth boundaries to full 1080p/4K edges!).
+   - Set **`AI Frame Stride`** → **`Every 2nd Frame`** (2× faster) or **`Every 3rd Frame`** (3× faster).
+   - Enable **`Persistent Disk Cache (~/.cache/kinema)`** so cached frames load in **< 1 ms** even after closing and reopening Lightworks.
+2. **Smooth Timeline Playback in Lightworks:**
+   - Play/scrub through a clip once to warm the cache, OR use Lightworks' **Timeline Render** (right-click the VFX segment → **Render**) on finished hero shots so timeline playback runs at locked real-time framerate.
+3. **Before Final Export:**
+   - Switch **`Depth Resolution`** back to **`Balanced (504px)`** (or **`High (644px)`**) and **`AI Frame Stride`** to **`Every Frame`** for maximum final quality.
+4. **Optional NVIDIA CUDA Speedup:**
+   - Kinema ships ready for **WebGPU (Vulkan)** across NVIDIA, AMD, and Intel GPUs. If you have an NVIDIA GPU with CUDA + cuDNN 9 and drop CUDA-enabled `libonnxruntime.so` + `libonnxruntime_providers_cuda.so` into `Kinema.ofx.bundle/Contents/Linux-x86-64/`, `Compute Backend = Auto` will automatically pick **CUDA**.
+
+---
+
+## 4. Troubleshooting
+
+- **"No matching .onnx model found" in Status:** Click **Browse Models Folder…** and select the directory containing your `.onnx` files (or click **Browse .onnx File…** to pick a specific model file directly).
+- **Upside-down matte or depth map:** Toggle **`Vertical Flip Fix (Host Y)`** (should stay **On** for Lightworks and standard bottom-up OpenFX hosts).
+- **Stale frames after replacing footage:** Click **`Clear Shared AI Cache`** in `Kinema Mask & Depth` (or delete `~/.cache/kinema/masks`).

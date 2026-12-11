@@ -1,0 +1,385 @@
+#include "KinemaCore.h"
+#include "KinemaGrading.h"
+#include "KinemaMatte.h"
+#include "KinemaPlugins.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+
+namespace fs = std::filesystem;
+
+namespace kinema {
+namespace {
+
+static HostSuites gSuites;
+
+constexpr const char* kName      = "Kinema Subject Accent";
+constexpr const char* kShortName = "KinemaAccent";
+constexpr const char* kLongName  = "Kinema AI Subject Accent & Background Separation";
+constexpr const char* kGrouping  = "Kinema";
+constexpr const char* kId        = "com.kinema.ofx.SubjectAccent";
+
+constexpr const char* kMaskSource     = "maskSource";
+constexpr const char* kSubExposure    = "subExposureEV";
+constexpr const char* kSubContrast    = "subContrast";
+constexpr const char* kSubClarity     = "subClarity";
+constexpr const char* kSubTemp        = "subTemp";
+constexpr const char* kSubSat         = "subSat";
+
+constexpr const char* kBgExposure     = "bgExposureEV";
+constexpr const char* kBgTemp         = "bgTemp";
+constexpr const char* kBgTint         = "bgTint";
+constexpr const char* kBgSat          = "bgSat";
+constexpr const char* kBgContrast     = "bgContrast";
+constexpr const char* kBgSoften       = "bgSoftenPx";
+constexpr const char* kBgAtmo         = "bgAtmo";
+constexpr const char* kBgAtmoColor    = "bgAtmoColor";
+
+constexpr const char* kDepthCutoff    = "depthCutoff";
+constexpr const char* kEdgeSnap       = "edgeSnap";
+constexpr const char* kChoke          = "edgeChoke";
+constexpr const char* kFeather        = "edgeFeather";
+constexpr const char* kTemporal       = "temporalSmooth";
+constexpr const char* kMasterMix      = "masterMix";
+constexpr const char* kViewMode       = "viewMode";
+
+constexpr const char* kModelsDir      = "modelsDir";
+constexpr const char* kBrowseDirBtn   = "browseDirBtn";
+constexpr const char* kCustomFile     = "customModelFile";
+constexpr const char* kBrowseFileBtn  = "browseFileBtn";
+constexpr const char* kBackend        = "computeBackend";
+constexpr const char* kFrameStride    = "frameStride";
+constexpr const char* kUseDiskCache   = "useDiskCache";
+constexpr const char* kFlipY          = "flipInputY";
+constexpr const char* kStatus         = "statusMsg";
+constexpr const char* kRefreshRev     = "refreshRev";
+
+InferenceRequest readReq(OfxParamSetHandle pSet, double time) {
+    InferenceRequest r;
+    int src = std::clamp(gSuites.getInt(pSet, kMaskSource, time, 2), 0, 2);
+    if (src == 0) {
+        r.kind = ModelKind::Panoptic;
+        r.panopticTarget = PanopticTarget::People;
+    } else if (src == 1) {
+        r.kind = ModelKind::Subject;
+    } else {
+        r.kind = ModelKind::Depth;
+        r.depthLongSide = 504;
+        r.skyToFar = true;
+    }
+    r.backend = static_cast<ComputeBackend>(std::clamp(gSuites.getInt(pSet, kBackend, time, 0), 0, 3));
+    r.modelsDir = gSuites.getString(pSet, kModelsDir);
+    r.customModelFile = gSuites.getString(pSet, kCustomFile);
+    r.frameIndex = static_cast<int>(std::lround(time));
+    r.frameStride = std::clamp(gSuites.getInt(pSet, kFrameStride, time, 0), 0, 2) + 1;
+    r.useDiskCache = (gSuites.getInt(pSet, kUseDiskCache, time, 0) != 0);
+    return r;
+}
+
+OfxStatus onDescribe(OfxImageEffectHandle eff) {
+    OfxPropertySetHandle props = nullptr;
+    gSuites.effect->getPropertySet(eff, &props);
+    gSuites.prop->propSetString(props, kOfxPropLabel, 0, kName);
+    gSuites.prop->propSetString(props, kOfxPropShortLabel, 0, kShortName);
+    gSuites.prop->propSetString(props, kOfxPropLongLabel, 0, kLongName);
+    gSuites.prop->propSetString(props, kOfxPropPluginDescription, 0,
+        "Accentuate foreground subjects/people while darkening, cooling, desaturating, or softly veiling the background.");
+    gSuites.prop->propSetString(props, kOfxImageEffectPluginPropGrouping, 0, kGrouping);
+    gSuites.prop->propSetString(props, kOfxImageEffectPropSupportedContexts, 0, kOfxImageEffectContextFilter);
+    gSuites.prop->propSetString(props, kOfxImageEffectPropSupportedPixelDepths, 0, kOfxBitDepthFloat);
+    gSuites.prop->propSetString(props, kOfxImageEffectPropSupportedPixelDepths, 1, kOfxBitDepthShort);
+    gSuites.prop->propSetString(props, kOfxImageEffectPropSupportedPixelDepths, 2, kOfxBitDepthByte);
+    gSuites.prop->propSetInt(props, kOfxImageEffectPluginPropSingleInstance, 0, 0);
+    gSuites.prop->propSetInt(props, kOfxImageEffectPluginPropHostFrameThreading, 0, 0);
+    gSuites.prop->propSetInt(props, kOfxImageEffectPropSupportsMultiResolution, 0, 0);
+    gSuites.prop->propSetInt(props, kOfxImageEffectPropSupportsMultipleClipPARs, 0, 0);
+    gSuites.prop->propSetInt(props, kOfxImageEffectPropSupportsTiles, 0, 0);
+    gSuites.prop->propSetString(props, kOfxImageEffectPluginRenderThreadSafety, 0, kOfxImageEffectRenderInstanceSafe);
+    return kOfxStatOK;
+}
+
+OfxStatus onDescribeInContext(OfxImageEffectHandle eff) {
+    OfxPropertySetHandle srcP = nullptr, dstP = nullptr;
+    gSuites.effect->clipDefine(eff, kOfxImageEffectSimpleSourceClipName, &srcP);
+    gSuites.prop->propSetString(srcP, kOfxImageEffectPropSupportedComponents, 0, kOfxImageComponentRGBA);
+    gSuites.prop->propSetInt(srcP, kOfxImageEffectPropSupportsTiles, 0, 0);
+    gSuites.effect->clipDefine(eff, kOfxImageEffectOutputClipName, &dstP);
+    gSuites.prop->propSetString(dstP, kOfxImageEffectPropSupportedComponents, 0, kOfxImageComponentRGBA);
+    gSuites.prop->propSetInt(dstP, kOfxImageEffectPropSupportsTiles, 0, 0);
+
+    OfxParamSetHandle pSet = nullptr;
+    gSuites.effect->getParamSet(eff, &pSet);
+    OfxPropertySetHandle p = nullptr;
+
+    gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kMaskSource, &p);
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Subject Detection");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "AI People (EoMT-S - Fastest)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "AI Subject (BiRefNet - Crisp Edges)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "AI 3D Depth (Near = Subject)");
+    gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 2);
+
+    // Subtle, organic cinematic defaults (pair with host color grading)
+    gSuites.defineDouble(pSet, kSubExposure, "Subject Exposure (EV)", "Lift/brighten subject", 0.12, -2.0, 2.0, -1.5, 1.5, true);
+    gSuites.defineDouble(pSet, kSubContrast, "Subject Contrast", "Contrast punch on subject", 1.04, 0.5, 1.8, 0.7, 1.5, true);
+    gSuites.defineDouble(pSet, kSubClarity,  "Subject Clarity", "Subtle micro-contrast detail pop", 0.15, 0.0, 1.0, 0.0, 1.0, true);
+    gSuites.defineDouble(pSet, kSubTemp,     "Subject Warmth", "Negative=cooler, Positive=warmer skin/subject", 0.05, -1.0, 1.0, -0.8, 0.8, true);
+    gSuites.defineDouble(pSet, kSubSat,      "Subject Saturation", "Color richness on subject", 1.04, 0.0, 2.0, 0.5, 1.6, true);
+
+    // Background separation
+    gSuites.defineDouble(pSet, kBgExposure,  "Background Exposure (EV)", "Darken background to accentuate subject", -0.45, -3.0, 2.0, -2.5, 1.0, true);
+    gSuites.defineDouble(pSet, kBgTemp,      "Background Temperature", "Negative=cooler cinematic blue/teal background", -0.20, -1.0, 1.0, -1.0, 1.0, true);
+    gSuites.defineDouble(pSet, kBgTint,      "Background Tint", "Negative=green, Positive=magenta", 0.0, -1.0, 1.0, -1.0, 1.0, true);
+    gSuites.defineDouble(pSet, kBgSat,       "Background Saturation", "Lower saturation makes subject pop", 0.84, 0.0, 2.0, 0.0, 1.5, true);
+    gSuites.defineDouble(pSet, kBgContrast,  "Background Contrast", "Soften harsh background contrast", 0.92, 0.4, 1.8, 0.5, 1.4, true);
+    gSuites.defineDouble(pSet, kBgSoften,    "Background Soften (px)", "Subtle background softening", 1.0, 0.0, 24.0, 0.0, 16.0, true);
+    gSuites.defineDouble(pSet, kBgAtmo,      "Background Atmosphere", "Subtle cool haze veil on background", 0.08, 0.0, 0.70, 0.0, 0.50, true);
+    gSuites.defineRGB(pSet, kBgAtmoColor,    "Atmosphere Tint", "Tint color for subtle background veil", 0.60, 0.74, 0.90);
+
+    // Matte tuning
+    gSuites.defineDouble(pSet, kDepthCutoff, "Depth Mode Split (0=Near, 1=Far)", "Used when Subject Detection = AI 3D Depth", 0.45, 0.05, 0.95, 0.1, 0.9, true);
+    gSuites.defineDouble(pSet, kEdgeSnap,    "Guided Edge Snap", "Snap subject edge to crisp video pixels", 0.65, 0.0, 1.0, 0.0, 1.0, false);
+    gSuites.defineDouble(pSet, kChoke,       "Edge Choke / Grow (px)", "Shrink (<0) or expand (>0) subject matte", 0.0, -15.0, 15.0, -8.0, 8.0, true);
+    gSuites.defineDouble(pSet, kFeather,     "Edge Feather (px)", "Soft blend transition between subject & bg", 5.0, 0.0, 30.0, 0.0, 18.0, true);
+    gSuites.defineDouble(pSet, kTemporal,    "Temporal Smooth", "Reduce frame-to-frame edge flicker", 0.35, 0.0, 1.0, 0.0, 1.0, false);
+    gSuites.defineDouble(pSet, kMasterMix,   "Master Mix", "Blend original vs accentuated result", 1.0, 0.0, 1.0, 0.0, 1.0, true);
+
+    gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kViewMode, &p);
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "View Mode");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Final Accentuated");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Subject Matte");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Split Before / After");
+    gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+
+    const std::string defDir = KinemaCore::defaultModelsDir();
+    gSuites.param->paramDefine(pSet, kOfxParamTypeString, kModelsDir, &p);
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Models Folder");
+    gSuites.prop->propSetString(p, kOfxParamPropDefault, 0, defDir.c_str());
+    gSuites.prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsDirectoryPath);
+
+    gSuites.param->paramDefine(pSet, kOfxParamTypePushButton, kBrowseDirBtn, &p);
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Browse Models Folder...");
+
+    gSuites.param->paramDefine(pSet, kOfxParamTypeString, kCustomFile, &p);
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Custom .onnx (Optional)");
+    gSuites.prop->propSetString(p, kOfxParamPropDefault, 0, "");
+    gSuites.prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsFilePath);
+
+    gSuites.param->paramDefine(pSet, kOfxParamTypePushButton, kBrowseFileBtn, &p);
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Browse .onnx File...");
+
+    gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kBackend, &p);
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Compute Backend");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Auto (CUDA -> WebGPU -> CPU)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Prefer CUDA (NVIDIA)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Prefer WebGPU (Vulkan)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "CPU Only");
+    gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+
+    gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kFrameStride, &p);
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "AI Frame Stride (Speed)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Every Frame");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Every 2nd Frame (2x Faster)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Every 3rd Frame (3x Faster)");
+    gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+
+    gSuites.defineBool(pSet, kUseDiskCache, "Persistent Disk Cache (~/.cache/kinema)", "Cache AI mattes to disk", 0);
+    gSuites.defineBool(pSet, kFlipY, "Vertical Flip Fix (Host Y)", "Enabled for bottom-up OpenFX hosts", 1);
+
+    gSuites.param->paramDefine(pSet, kOfxParamTypeString, kStatus, &p);
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Status");
+    gSuites.prop->propSetString(p, kOfxParamPropDefault, 0, defDir.empty() ? "Click Browse Models Folder..." : "Ready");
+    gSuites.prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsSingleLine);
+    gSuites.prop->propSetInt(p, kOfxParamPropEnabled, 0, 0);
+    gSuites.prop->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 0);
+
+    gSuites.param->paramDefine(pSet, kOfxParamTypeInteger, kRefreshRev, &p);
+    gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    gSuites.prop->propSetInt(p, kOfxParamPropSecret, 0, 1);
+    gSuites.prop->propSetInt(p, kOfxParamPropPersistant, 0, 0);
+    gSuites.prop->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 1);
+    return kOfxStatOK;
+}
+
+OfxStatus onInstanceChanged(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
+    char* name = nullptr;
+    gSuites.prop->propGetString(inArgs, kOfxPropName, 0, &name);
+    if (!name) return kOfxStatReplyDefault;
+    OfxParamSetHandle pSet = nullptr;
+    if (gSuites.effect->getParamSet(inst, &pSet) != kOfxStatOK || !pSet) return kOfxStatReplyDefault;
+    double time = 0.0;
+    gSuites.prop->propGetDouble(inArgs, kOfxPropTime, 0, &time);
+
+    if (std::strcmp(name, kBrowseDirBtn) == 0) {
+        std::string chosen = KinemaCore::openLinuxPicker(true, gSuites.getString(pSet, kModelsDir));
+        if (!chosen.empty()) {
+            gSuites.setString(pSet, kModelsDir, chosen);
+            std::string status;
+            KinemaCore::instance().verifyModel(readReq(pSet, time), status);
+            gSuites.setString(pSet, kStatus, status);
+            gSuites.bumpInt(pSet, kRefreshRev);
+        }
+        return kOfxStatOK;
+    }
+    if (std::strcmp(name, kBrowseFileBtn) == 0) {
+        std::string cur = gSuites.getString(pSet, kCustomFile);
+        std::string start = !cur.empty() ? fs::path(cur).parent_path().string() : gSuites.getString(pSet, kModelsDir);
+        std::string chosen = KinemaCore::openLinuxPicker(false, start);
+        if (!chosen.empty()) {
+            gSuites.setString(pSet, kCustomFile, chosen);
+            std::string status;
+            KinemaCore::instance().verifyModel(readReq(pSet, time), status);
+            gSuites.setString(pSet, kStatus, status);
+            gSuites.bumpInt(pSet, kRefreshRev);
+        }
+        return kOfxStatOK;
+    }
+    return kOfxStatReplyDefault;
+}
+
+OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
+    double time = 0.0;
+    gSuites.prop->propGetDouble(inArgs, kOfxPropTime, 0, &time);
+
+    OfxParamSetHandle pSet = nullptr;
+    if (gSuites.effect->getParamSet(inst, &pSet) != kOfxStatOK || !pSet) return kOfxStatFailed;
+
+    OfxImageClipHandle srcClip = nullptr, dstClip = nullptr;
+    gSuites.effect->clipGetHandle(inst, kOfxImageEffectSimpleSourceClipName, &srcClip, nullptr);
+    gSuites.effect->clipGetHandle(inst, kOfxImageEffectOutputClipName, &dstClip, nullptr);
+    if (!srcClip || !dstClip) return kOfxStatFailed;
+
+    OfxPropertySetHandle srcImg = nullptr, dstImg = nullptr;
+    if (gSuites.effect->clipGetImage(srcClip, time, nullptr, &srcImg) != kOfxStatOK || !srcImg) return kOfxStatFailed;
+    if (gSuites.effect->clipGetImage(dstClip, time, nullptr, &dstImg) != kOfxStatOK || !dstImg) {
+        gSuites.effect->clipReleaseImage(srcImg);
+        return kOfxStatFailed;
+    }
+
+    void *srcPtr = nullptr, *dstPtr = nullptr;
+    int srcRB = 0, dstRB = 0;
+    int sB[4] = {0}, dB[4] = {0};
+    char* depthStr = nullptr;
+    gSuites.prop->propGetPointer(srcImg, kOfxImagePropData, 0, &srcPtr);
+    gSuites.prop->propGetInt(srcImg, kOfxImagePropRowBytes, 0, &srcRB);
+    gSuites.prop->propGetIntN(srcImg, kOfxImagePropBounds, 4, sB);
+    gSuites.prop->propGetString(srcImg, kOfxImageEffectPropPixelDepth, 0, &depthStr);
+    gSuites.prop->propGetPointer(dstImg, kOfxImagePropData, 0, &dstPtr);
+    gSuites.prop->propGetInt(dstImg, kOfxImagePropRowBytes, 0, &dstRB);
+    gSuites.prop->propGetIntN(dstImg, kOfxImagePropBounds, 4, dB);
+
+    const PixelDepth pd = parsePixelDepth(depthStr);
+    const int w = std::min(sB[2] - sB[0], dB[2] - dB[0]);
+    const int h = std::min(sB[3] - sB[1], dB[3] - dB[1]);
+
+    if (!srcPtr || !dstPtr || w <= 0 || h <= 0 || pd == PixelDepth::Unknown) {
+        gSuites.effect->clipReleaseImage(srcImg);
+        gSuites.effect->clipReleaseImage(dstImg);
+        return kOfxStatFailed;
+    }
+
+    const bool flipY = (gSuites.getInt(pSet, kFlipY, time, 1) != 0);
+    cv::Mat rgb32f, luma32f, alpha32f;
+    ofxToFloatFrames(static_cast<const uint8_t*>(srcPtr), srcRB, pd, w, h, flipY, rgb32f, luma32f, alpha32f);
+
+    InferenceRequest req = readReq(pSet, time);
+    InferenceOutput inf = KinemaCore::instance().getOrInfer(rgb32f, luma32f, req);
+    if (!inf.ok || inf.matte32f.empty()) {
+        copyOfxPassThrough(static_cast<const uint8_t*>(srcPtr), srcRB, static_cast<uint8_t*>(dstPtr), dstRB, pd, w, h);
+        gSuites.effect->clipReleaseImage(srcImg);
+        gSuites.effect->clipReleaseImage(dstImg);
+        return kOfxStatOK;
+    }
+
+    const std::string resolved = KinemaCore::resolveModelPath(req.kind, req.modelsDir, req.customModelFile);
+    const std::string sig = KinemaCore::buildSignature(req, resolved);
+    const float tempS = static_cast<float>(gSuites.getDouble(pSet, kTemporal, time, 0.35));
+    cv::Mat stable = KinemaCore::instance().temporalBlendCached(req, sig, req.frameIndex, inf.matte32f, tempS);
+
+    const float snap = static_cast<float>(gSuites.getDouble(pSet, kEdgeSnap, time, 0.65));
+    cv::Mat refined = refineMatteWithGuide(stable, luma32f, snap);
+
+    MatteShapeParams sp;
+    if (req.kind == ModelKind::Depth) {
+        // Near = Subject (1.0), Far = Background (0.0) with smooth organic depth ramp
+        float split = static_cast<float>(gSuites.getDouble(pSet, kDepthCutoff, time, 0.45));
+        sp.nearCut = std::max(0.0f, split - 0.22f);
+        sp.farCut  = std::min(1.0f, split + 0.22f);
+        sp.invert  = true;
+    }
+    sp.choke   = static_cast<float>(gSuites.getDouble(pSet, kChoke, time, 0.0));
+    sp.feather = static_cast<float>(gSuites.getDouble(pSet, kFeather, time, 5.0));
+    cv::Mat subMatte = shapeMatte(refined, sp);
+
+    const int viewMode = std::clamp(gSuites.getInt(pSet, kViewMode, time, 0), 0, 2);
+    cv::Mat outRgb;
+    if (viewMode == 1) {
+        outRgb.create(h, w, CV_32FC3);
+        for (int y = 0; y < h; ++y) {
+            const float* m = subMatte.ptr<float>(y);
+            cv::Vec3f* o = outRgb.ptr<cv::Vec3f>(y);
+            for (int x = 0; x < w; ++x) o[x] = cv::Vec3f(m[x], m[x], m[x]);
+        }
+    } else {
+        SubjectAccentParams ap;
+        ap.subExposureEV = static_cast<float>(gSuites.getDouble(pSet, kSubExposure, time, 0.20));
+        ap.subContrast   = static_cast<float>(gSuites.getDouble(pSet, kSubContrast, time, 1.06));
+        ap.subClarity    = static_cast<float>(gSuites.getDouble(pSet, kSubClarity, time, 0.20));
+        ap.subTemp       = static_cast<float>(gSuites.getDouble(pSet, kSubTemp, time, 0.08));
+        ap.subSat        = static_cast<float>(gSuites.getDouble(pSet, kSubSat, time, 1.06));
+        ap.bgExposureEV  = static_cast<float>(gSuites.getDouble(pSet, kBgExposure, time, -0.65));
+        ap.bgTemp        = static_cast<float>(gSuites.getDouble(pSet, kBgTemp, time, -0.25));
+        ap.bgTint        = static_cast<float>(gSuites.getDouble(pSet, kBgTint, time, 0.0));
+        ap.bgSat         = static_cast<float>(gSuites.getDouble(pSet, kBgSat, time, 0.78));
+        ap.bgContrast    = static_cast<float>(gSuites.getDouble(pSet, kBgContrast, time, 0.88));
+        ap.bgSoftenPx    = static_cast<float>(gSuites.getDouble(pSet, kBgSoften, time, 2.0));
+        ap.bgAtmosphere  = static_cast<float>(gSuites.getDouble(pSet, kBgAtmo, time, 0.10));
+        gSuites.getRGB(pSet, kBgAtmoColor, time, ap.bgAtmoColor[0], ap.bgAtmoColor[1], ap.bgAtmoColor[2]);
+        ap.masterMix     = static_cast<float>(gSuites.getDouble(pSet, kMasterMix, time, 1.0));
+
+        outRgb = renderSubjectAccent(rgb32f, subMatte, ap);
+        if (viewMode == 2) {
+            const int midX = w / 2;
+            for (int y = 0; y < h; ++y) {
+                const cv::Vec3f* s = rgb32f.ptr<cv::Vec3f>(y);
+                cv::Vec3f* o = outRgb.ptr<cv::Vec3f>(y);
+                for (int x = 0; x < midX; ++x) o[x] = s[x];
+                if (midX < w) o[midX] = cv::Vec3f(0.95f, 0.95f, 0.95f);
+            }
+        }
+    }
+
+    floatFramesToOfx(outRgb, alpha32f, static_cast<uint8_t*>(dstPtr), dstRB, pd, w, h, flipY);
+    gSuites.effect->clipReleaseImage(srcImg);
+    gSuites.effect->clipReleaseImage(dstImg);
+    return kOfxStatOK;
+}
+
+OfxStatus pluginMain(const char* action, const void* handle,
+                     OfxPropertySetHandle inArgs, OfxPropertySetHandle /*outArgs*/) {
+    if (!action) return kOfxStatReplyDefault;
+    auto eff = reinterpret_cast<OfxImageEffectHandle>(const_cast<void*>(handle));
+    if (std::strcmp(action, kOfxActionLoad) == 0)
+        return gSuites.fetchFrom(gSuites.host) ? kOfxStatOK : kOfxStatErrMissingHostFeature;
+    if (std::strcmp(action, kOfxActionUnload) == 0) return kOfxStatOK;
+    if (std::strcmp(action, kOfxActionDescribe) == 0) return onDescribe(eff);
+    if (std::strcmp(action, kOfxImageEffectActionDescribeInContext) == 0) return onDescribeInContext(eff);
+    if (std::strcmp(action, kOfxActionCreateInstance) == 0) return kOfxStatOK;
+    if (std::strcmp(action, kOfxActionDestroyInstance) == 0) return kOfxStatOK;
+    if (std::strcmp(action, kOfxActionInstanceChanged) == 0) return onInstanceChanged(eff, inArgs);
+    if (std::strcmp(action, kOfxImageEffectActionRender) == 0) return onRender(eff, inArgs);
+    return kOfxStatReplyDefault;
+}
+
+void setHost(OfxHost* h) { gSuites.host = h; }
+
+static OfxPlugin gPlugin = {
+    kOfxImageEffectPluginApi, 1, kId, 1, 0, setHost, pluginMain
+};
+
+} // namespace
+
+OfxPlugin* getSubjectAccentPlugin() { return &gPlugin; }
+
+} // namespace kinema

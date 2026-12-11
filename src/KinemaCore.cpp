@@ -1,0 +1,1170 @@
+#include "KinemaCore.h"
+
+#include <opencv2/imgproc.hpp>
+#include <zlib.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+
+namespace fs = std::filesystem;
+
+namespace kinema {
+
+namespace {
+
+constexpr float kImageNetMean[3] = {0.485f, 0.456f, 0.406f};
+constexpr float kImageNetStd[3]  = {0.229f, 0.224f, 0.225f};
+
+std::string toLowerAscii(std::string s) {
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return s;
+}
+
+bool checkOrt(const OrtMinApi& api, OrtStatusPtr st, std::string& err) {
+    if (!st) return true;
+    const char* msg = api.GetErrorMessage(st);
+    err = msg ? msg : "Unknown ONNX Runtime error";
+    api.ReleaseStatus(st);
+    return false;
+}
+
+int roundToMultiple(float v, int m) {
+    int r = static_cast<int>(std::lround(v / static_cast<float>(m))) * m;
+    return std::max(m, r);
+}
+
+uint64_t fnv1a64(const void* data, size_t len, uint64_t seed = 14695981039346656037ULL) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    uint64_t h = seed;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+bool matchesPanopticTarget(int clsId, PanopticTarget target) {
+    // Standard COCO Panoptic 133 contiguous classes (0..79 things, 80..132 stuff)
+    switch (target) {
+        case PanopticTarget::People:
+            return clsId == 0;
+        case PanopticTarget::Sky:
+            return clsId == 119;
+        case PanopticTarget::ForegroundThings:
+            return clsId >= 0 && clsId <= 79;
+        case PanopticTarget::Vehicles:
+            return clsId >= 1 && clsId <= 8;
+        case PanopticTarget::Animals:
+            return clsId >= 14 && clsId <= 23;
+        case PanopticTarget::FoliageNature:
+            return clsId == 95 || clsId == 118 || clsId == 125 || clsId == 126 || clsId == 128;
+        case PanopticTarget::BackgroundStuff:
+            return clsId >= 80 && clsId <= 132;
+    }
+    return false;
+}
+
+} // namespace
+
+KinemaCore& KinemaCore::instance() {
+    // Intentionally immortal singleton: avoids WebGPU/Dawn static-destruction-order crashes when
+    // the NLE host (Lightworks) shuts down and unloads shared libraries.
+    static KinemaCore* core = new KinemaCore();
+    return *core;
+}
+
+KinemaCore::~KinemaCore() {
+    std::lock_guard<std::mutex> lk(ortMutex_);
+    for (auto& s : sessions_) releaseSessionObjLocked(s);
+    sessions_.clear();
+    if (cpuMemInfo_ && api_.tbl) {
+        api_.ReleaseMemoryInfo(cpuMemInfo_);
+        cpuMemInfo_ = nullptr;
+    }
+    if (env_ && api_.tbl) {
+        api_.ReleaseEnv(env_);
+        env_ = nullptr;
+    }
+}
+
+std::string KinemaCore::expandHome(const std::string& path) {
+    if (path.empty()) return path;
+    if (path[0] == '~' && (path.size() == 1 || path[1] == '/')) {
+        const char* home = std::getenv("HOME");
+        if (home && *home) return std::string(home) + path.substr(1);
+    }
+    return path;
+}
+
+std::string KinemaCore::pluginBinaryDir() {
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<const void*>(&KinemaCore::pluginBinaryDir), &info) && info.dli_fname) {
+        std::error_code ec;
+        fs::path p = fs::canonical(info.dli_fname, ec);
+        if (ec) p = fs::path(info.dli_fname);
+        return p.parent_path().string();
+    }
+    return {};
+}
+
+std::string KinemaCore::defaultModelsDir() {
+    const char* envDir = std::getenv("KINEMA_MODELS_DIR");
+    if (envDir && *envDir && fs::is_directory(envDir)) return envDir;
+    const char* home = std::getenv("HOME");
+    if (home && *home) {
+        const std::vector<std::string> candidates = {
+            std::string(home) + "/.local/share/kinema/models",
+            std::string(home) + "/.cache/greycard/models",
+            std::string(home) + "/models"
+        };
+        for (const auto& c : candidates) {
+            std::error_code ec;
+            if (fs::is_directory(c, ec)) return c;
+        }
+    }
+    return {};
+}
+
+std::string KinemaCore::resolveModelPath(ModelKind kind, const std::string& modelsDir, const std::string& customFile) {
+    std::error_code ec;
+    const std::string expFile = expandHome(customFile);
+    if (!expFile.empty() && fs::is_regular_file(expFile, ec)) {
+        return expFile;
+    }
+
+    std::string dir = expandHome(modelsDir);
+    if (dir.empty() || !fs::is_directory(dir, ec)) dir = defaultModelsDir();
+    if (dir.empty() || !fs::is_directory(dir, ec)) return {};
+
+    std::vector<fs::path> onnxFiles;
+    auto scan = [&](const fs::path& d, int depth, auto&& self) -> void {
+        std::error_code lec;
+        for (const auto& entry : fs::directory_iterator(d, lec)) {
+            if (lec) break;
+            if (entry.is_regular_file(lec)) {
+                if (toLowerAscii(entry.path().extension().string()) == ".onnx") {
+                    onnxFiles.push_back(entry.path());
+                }
+            } else if (depth < 2 && entry.is_directory(lec)) {
+                self(entry.path(), depth + 1, self);
+            }
+        }
+    };
+    scan(fs::path(dir), 0, scan);
+    if (onnxFiles.empty()) return {};
+
+    auto score = [&](const fs::path& p) -> int {
+        const std::string f = toLowerAscii(p.string());
+        if (kind == ModelKind::Subject) {
+            if (f.find("birefnet") != std::string::npos && f.find("webgpu") != std::string::npos) return 100;
+            if (f.find("birefnet") != std::string::npos) return 90;
+            if (f.find("rmbg") != std::string::npos) return 80;
+            if (f.find("isnet") != std::string::npos) return 70;
+            if (f.find("u2net") != std::string::npos) return 60;
+            if (f.find("subject") != std::string::npos || f.find("matte") != std::string::npos) return 50;
+            return 0;
+        }
+        if (kind == ModelKind::Depth) {
+            if (f.find("da3") != std::string::npos && f.find("metric") != std::string::npos) return 100;
+            if (f.find("depth_anything") != std::string::npos || f.find("depth-anything") != std::string::npos) return 90;
+            if (f.find("da3") != std::string::npos) return 85;
+            if (f.find("depth") != std::string::npos) return 70;
+            return 0;
+        }
+        // Panoptic
+        if (f.find("eomt") != std::string::npos && f.find("panoptic") != std::string::npos) return 100;
+        if (f.find("panoptic") != std::string::npos) return 85;
+        if (f.find("eomt") != std::string::npos) return 80;
+        return 0;
+    };
+
+    int bestScore = 0;
+    fs::path best;
+    for (const auto& p : onnxFiles) {
+        int s = score(p);
+        if (s > bestScore) {
+            bestScore = s;
+            best = p;
+        }
+    }
+    return bestScore > 0 ? best.string() : std::string{};
+}
+
+std::string KinemaCore::openLinuxPicker(bool pickDirectory, const std::string& startDir) {
+    auto execTool = [](const std::vector<std::string>& args) -> std::pair<bool, std::string> {
+        int pipefd[2];
+        if (pipe(pipefd) != 0) return {false, {}};
+        pid_t pid = fork();
+        if (pid < 0) {
+            close(pipefd[0]);
+            close(pipefd[1]);
+            return {false, {}};
+        }
+        if (pid == 0) {
+            close(pipefd[0]);
+            dup2(pipefd[1], STDOUT_FILENO);
+            close(pipefd[1]);
+            FILE* devnull = std::fopen("/dev/null", "w");
+            if (devnull) {
+                dup2(fileno(devnull), STDERR_FILENO);
+                std::fclose(devnull);
+            }
+            std::vector<char*> argv;
+            argv.reserve(args.size() + 1);
+            for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+            argv.push_back(nullptr);
+            execvp(argv[0], argv.data());
+            _exit(127);
+        }
+        close(pipefd[1]);
+        std::string out;
+        char buf[512];
+        ssize_t n = 0;
+        while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) out.append(buf, static_cast<size_t>(n));
+        close(pipefd[0]);
+        int st = 0;
+        waitpid(pid, &st, 0);
+        if (!WIFEXITED(st)) return {false, {}};
+        int code = WEXITSTATUS(st);
+        if (code == 127) return {false, {}};
+        while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+        return {true, (code == 0) ? out : std::string{}};
+    };
+
+    std::string init = expandHome(startDir);
+    if (init.empty()) {
+        const char* home = std::getenv("HOME");
+        init = (home && *home) ? std::string(home) : std::string("/");
+    }
+
+    if (pickDirectory) {
+        auto r1 = execTool({"kdialog", "--title", "Kinema: Select AI Models Folder", "--getexistingdirectory", init});
+        if (r1.first) return r1.second;
+        auto r2 = execTool({"zenity", "--file-selection", "--directory", "--title=Kinema: Select AI Models Folder",
+                            "--filename=" + init + "/"});
+        if (r2.first) return r2.second;
+    } else {
+        auto r1 = execTool({"kdialog", "--title", "Kinema: Select ONNX Model (.onnx)", "--getopenfilename", init,
+                            "ONNX Models (*.onnx)"});
+        if (r1.first) return r1.second;
+        auto r2 = execTool({"zenity", "--file-selection", "--title=Kinema: Select ONNX Model (.onnx)",
+                            "--file-filter=ONNX Models (*.onnx) | *.onnx",
+                            "--filename=" + init + "/"});
+        if (r2.first) return r2.second;
+    }
+    return {};
+}
+
+uint64_t KinemaCore::computeFrameHash(const cv::Mat& luma32f) {
+    if (luma32f.empty()) return 0;
+    cv::Mat tiny;
+    cv::resize(luma32f, tiny, cv::Size(16, 16), 0.0, 0.0, cv::INTER_AREA);
+    uint8_t quant[256];
+    const float* p = tiny.ptr<float>(0);
+    for (int i = 0; i < 256; ++i) {
+        // Quantize to 6 bits so minor float rounding doesn't bust cache across nodes
+        int v = static_cast<int>(std::lround(std::max(0.0f, std::min(1.0f, p[i])) * 63.0f));
+        quant[i] = static_cast<uint8_t>(v);
+    }
+    uint64_t h = fnv1a64(quant, sizeof(quant));
+    int dims[2] = {luma32f.cols, luma32f.rows};
+    return fnv1a64(dims, sizeof(dims), h);
+}
+
+std::string KinemaCore::buildSignature(const InferenceRequest& req, const std::string& resolvedPath) {
+    std::ostringstream oss;
+    oss << static_cast<int>(req.kind) << "|"
+        << ((req.kind == ModelKind::Panoptic) ? static_cast<int>(req.panopticTarget) : 0) << "|"
+        << resolvedPath << "|"
+        << ((req.kind == ModelKind::Depth) ? req.depthLongSide : 0) << "|"
+        << ((req.kind == ModelKind::Depth && req.skyToFar) ? 1 : 0);
+    return oss.str();
+}
+
+bool KinemaCore::ensureRuntimeLocked(std::string& outErr) {
+    if (ortHandle_ && api_.tbl && env_) return true;
+
+    std::vector<std::string> searchDirs;
+    for (const char* var : {"KINEMA_ORT_LIB", "AIMASK_ORT_LIB"}) {
+        const char* envLib = std::getenv(var);
+        if (envLib && *envLib) {
+            fs::path p(envLib);
+            if (fs::is_regular_file(p)) searchDirs.push_back(p.parent_path().string());
+            else if (fs::is_directory(p)) searchDirs.push_back(p.string());
+        }
+    }
+
+    const std::string binDir = pluginBinaryDir();
+    if (!binDir.empty()) {
+        searchDirs.push_back(binDir);
+        searchDirs.push_back(binDir + "/lib");
+    }
+
+    std::string lastDlErr;
+    auto tryLoadFromDir = [&](const std::string& d) -> bool {
+        std::error_code ec;
+        fs::path ortPath = fs::path(d) / "libonnxruntime.so";
+        if (!fs::exists(ortPath, ec)) return false;
+
+        fs::path dawnPath = fs::path(d) / "libwebgpu_dawn.so";
+        if (fs::exists(dawnPath, ec) && !dawnHandle_) {
+            dawnHandle_ = dlopen(dawnPath.c_str(), RTLD_NOW | RTLD_GLOBAL);
+        }
+        // Optional CUDA provider shared library if bundled next to Kinema.ofx
+        fs::path cudaShared = fs::path(d) / "libonnxruntime_providers_shared.so";
+        if (fs::exists(cudaShared, ec)) {
+            dlopen(cudaShared.c_str(), RTLD_NOW | RTLD_GLOBAL);
+        }
+        ortHandle_ = dlopen(ortPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!ortHandle_) {
+            const char* e = dlerror();
+            lastDlErr = e ? e : "dlopen failed";
+            return false;
+        }
+        return true;
+    };
+
+    for (const auto& d : searchDirs) {
+        if (tryLoadFromDir(d)) break;
+    }
+    if (!ortHandle_) {
+        ortHandle_ = dlopen("libonnxruntime.so", RTLD_NOW | RTLD_LOCAL);
+        if (!ortHandle_) {
+            const char* e = dlerror();
+            lastDlErr = e ? e : "libonnxruntime.so not found";
+        }
+    }
+    if (!ortHandle_) {
+        outErr = "libonnxruntime.so not found (" + lastDlErr + ")";
+        return false;
+    }
+
+    using GetApiBaseFn = const OrtApiBase* (*)(void);
+    auto getBase = reinterpret_cast<GetApiBaseFn>(dlsym(ortHandle_, "OrtGetApiBase"));
+    if (!getBase) {
+        outErr = "OrtGetApiBase missing";
+        return false;
+    }
+    const OrtApiBase* base = getBase();
+    if (!base || !base->GetApi) {
+        outErr = "Invalid OrtApiBase";
+        return false;
+    }
+    if (base->GetVersionString) ortVersion_ = base->GetVersionString();
+
+    const void* rawApi = nullptr;
+    for (uint32_t v : {24u, 22u, 20u, 18u, 17u}) {
+        rawApi = base->GetApi(v);
+        if (rawApi) break;
+    }
+    if (!rawApi) {
+        outErr = "Unsupported ORT API (" + ortVersion_ + ")";
+        return false;
+    }
+    api_.tbl = reinterpret_cast<const void* const*>(rawApi);
+
+    if (!checkOrt(api_, api_.CreateEnv(ORT_LOGGING_LEVEL_ERROR, "KinemaOFX", &env_), outErr)) return false;
+    if (!checkOrt(api_, api_.CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &cpuMemInfo_), outErr)) return false;
+    if (!checkOrt(api_, api_.GetAllocatorWithDefaultOptions(&defaultAlloc_), outErr)) return false;
+
+    hasCuda_ = false;
+    hasWebGPU_ = false;
+    char** providers = nullptr;
+    int nProv = 0;
+    std::string pErr;
+    if (checkOrt(api_, api_.GetAvailableProviders(&providers, &nProv), pErr) && providers) {
+        for (int i = 0; i < nProv; ++i) {
+            if (!providers[i]) continue;
+            std::string lo = toLowerAscii(providers[i]);
+            if (lo.find("cuda") != std::string::npos) hasCuda_ = true;
+            if (lo.find("webgpu") != std::string::npos) hasWebGPU_ = true;
+        }
+        std::string rErr;
+        checkOrt(api_, api_.ReleaseAvailableProviders(providers, nProv), rErr);
+    }
+    return true;
+}
+
+void KinemaCore::releaseSessionObjLocked(LoadedSession& s) {
+    if (s.session && api_.tbl) {
+        api_.ReleaseSession(s.session);
+        s.session = nullptr;
+    }
+}
+
+KinemaCore::LoadedSession* KinemaCore::getOrCreateSessionLocked(
+    const std::string& modelPath, ComputeBackend backend, std::string& outErr) {
+    for (auto it = sessions_.begin(); it != sessions_.end(); ++it) {
+        if (it->modelPath == modelPath && it->requestedBackend == backend && it->session) {
+            sessions_.splice(sessions_.begin(), sessions_, it);
+            return &sessions_.front();
+        }
+    }
+
+    // Evict oldest session if we already hold 2 warm models
+    while (sessions_.size() >= 2) {
+        releaseSessionObjLocked(sessions_.back());
+        sessions_.pop_back();
+    }
+
+    auto tryCreate = [&](const char* epName, OrtSession** outSess, std::string& err) -> bool {
+        OrtSessionOptions* opts = nullptr;
+        if (!checkOrt(api_, api_.CreateSessionOptions(&opts), err)) return false;
+
+        int threads = std::max(1, std::min(8, static_cast<int>(std::thread::hardware_concurrency())));
+        std::string ign;
+        checkOrt(api_, api_.SetIntraOpNumThreads(opts, threads), ign);
+        checkOrt(api_, api_.SetInterOpNumThreads(opts, 1), ign);
+        checkOrt(api_, api_.SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_ALL), ign);
+
+        if (epName && *epName) {
+            if (!checkOrt(api_, api_.SessionOptionsAppendExecutionProvider(opts, epName, nullptr, nullptr, 0), err)) {
+                api_.ReleaseSessionOptions(opts);
+                return false;
+            }
+        }
+        bool ok = checkOrt(api_, api_.CreateSession(env_, modelPath.c_str(), opts, outSess), err);
+        api_.ReleaseSessionOptions(opts);
+        return ok && (*outSess != nullptr);
+    };
+
+    // Build ordered backend preference list
+    std::vector<std::pair<const char*, std::string>> order;
+    if (backend == ComputeBackend::AutoBest) {
+        if (hasCuda_) order.push_back({"CUDA", "CUDA (NVIDIA GPU)"});
+        if (hasWebGPU_) order.push_back({"WebGPU", "WebGPU (GPU)"});
+        order.push_back({"", "CPU"});
+    } else if (backend == ComputeBackend::CudaOnly) {
+        if (hasCuda_) order.push_back({"CUDA", "CUDA (NVIDIA GPU)"});
+        if (hasWebGPU_) order.push_back({"WebGPU", "WebGPU (CUDA unavailable)"});
+        order.push_back({"", "CPU (Fallback)"});
+    } else if (backend == ComputeBackend::WebGpuOnly) {
+        if (hasWebGPU_) order.push_back({"WebGPU", "WebGPU (GPU)"});
+        order.push_back({"", "CPU (Fallback)"});
+    } else {
+        order.push_back({"", "CPU"});
+    }
+
+    LoadedSession ls;
+    ls.modelPath = modelPath;
+    ls.requestedBackend = backend;
+
+    std::string combinedErr;
+    for (const auto& [ep, label] : order) {
+        std::string e;
+        if (tryCreate(ep, &ls.session, e)) {
+            ls.activeProvider = label;
+            break;
+        }
+        if (!combinedErr.empty()) combinedErr += " | ";
+        combinedErr += label + ": " + e;
+    }
+
+    if (!ls.session) {
+        outErr = combinedErr.empty() ? "Failed to create ORT session" : combinedErr;
+        return nullptr;
+    }
+
+    // Query input metadata
+    size_t inCount = 0;
+    if (!checkOrt(api_, api_.SessionGetInputCount(ls.session, &inCount), outErr) || inCount == 0) {
+        releaseSessionObjLocked(ls);
+        if (outErr.empty()) outErr = "Model has 0 inputs";
+        return nullptr;
+    }
+
+    char* rawIn = nullptr;
+    if (!checkOrt(api_, api_.SessionGetInputName(ls.session, 0, defaultAlloc_, &rawIn), outErr) || !rawIn) {
+        releaseSessionObjLocked(ls);
+        return nullptr;
+    }
+    ls.inputName = rawIn;
+    std::string fErr;
+    checkOrt(api_, api_.AllocatorFree(defaultAlloc_, rawIn), fErr);
+
+    OrtTypeInfo* ti = nullptr;
+    if (checkOrt(api_, api_.SessionGetInputTypeInfo(ls.session, 0, &ti), outErr) && ti) {
+        const OrtTensorTypeAndShapeInfo* tsi = nullptr;
+        if (checkOrt(api_, api_.CastTypeInfoToTensorInfo(ti, &tsi), outErr) && tsi) {
+            checkOrt(api_, api_.GetTensorElementType(tsi, &ls.inputElemType), outErr);
+            size_t nd = 0;
+            if (checkOrt(api_, api_.GetDimensionsCount(tsi, &nd), outErr) && nd > 0 && nd <= 8) {
+                ls.inputDims.resize(nd, -1);
+                checkOrt(api_, api_.GetDimensions(tsi, ls.inputDims.data(), nd), outErr);
+            }
+        }
+        api_.ReleaseTypeInfo(ti);
+    }
+
+    size_t outCount = 0;
+    if (!checkOrt(api_, api_.SessionGetOutputCount(ls.session, &outCount), outErr) || outCount == 0) {
+        releaseSessionObjLocked(ls);
+        if (outErr.empty()) outErr = "Model has 0 outputs";
+        return nullptr;
+    }
+    ls.outputNames.reserve(outCount);
+    for (size_t i = 0; i < outCount; ++i) {
+        char* rawOut = nullptr;
+        if (checkOrt(api_, api_.SessionGetOutputName(ls.session, i, defaultAlloc_, &rawOut), outErr) && rawOut) {
+            ls.outputNames.emplace_back(rawOut);
+            checkOrt(api_, api_.AllocatorFree(defaultAlloc_, rawOut), fErr);
+        }
+    }
+
+    sessions_.push_front(std::move(ls));
+    return &sessions_.front();
+}
+
+uint16_t KinemaCore::floatToHalf(float f) {
+    uint32_t x = 0;
+    std::memcpy(&x, &f, sizeof(x));
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant = (mant | 0x00800000u) >> (1 - exp);
+        return static_cast<uint16_t>(sign | ((mant + 0x00001000u) >> 13));
+    }
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x00001000u) >> 13));
+}
+
+float KinemaCore::halfToFloat(uint16_t h) {
+    uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
+    uint32_t exp = (static_cast<uint32_t>(h) >> 10) & 0x1Fu;
+    uint32_t mant = static_cast<uint32_t>(h) & 0x03FFu;
+    uint32_t out = 0;
+    if (exp == 0) {
+        if (mant == 0) out = sign;
+        else {
+            exp = 127 - 14;
+            while ((mant & 0x0400u) == 0) { mant <<= 1; --exp; }
+            mant &= 0x03FFu;
+            out = sign | (exp << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        out = sign | 0x7F800000u | (mant << 13);
+    } else {
+        out = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &out, sizeof(f));
+    return f;
+}
+
+bool KinemaCore::runSessionLocked(LoadedSession& s, const cv::Mat& rgb32f, const InferenceRequest& req,
+                                  cv::Mat& outMatte32f, std::string& outErr) {
+    int inH = 0, inW = 0;
+    int validH = 0, validW = 0;
+    bool letterbox = false;
+
+    if (req.kind == ModelKind::Panoptic) {
+        inH = (s.inputDims.size() == 4 && s.inputDims[2] > 0) ? static_cast<int>(s.inputDims[2]) : 640;
+        inW = (s.inputDims.size() == 4 && s.inputDims[3] > 0) ? static_cast<int>(s.inputDims[3]) : 640;
+        letterbox = true;
+    } else if (s.inputDims.size() == 4 && s.inputDims[2] > 0 && s.inputDims[3] > 0) {
+        inH = static_cast<int>(s.inputDims[2]);
+        inW = static_cast<int>(s.inputDims[3]);
+    } else if (req.kind == ModelKind::Subject) {
+        inH = 1024;
+        inW = 1024;
+    } else {
+        const int longSide = std::max(224, std::min(700, req.depthLongSide));
+        const float sw = static_cast<float>(rgb32f.cols);
+        const float sh = static_cast<float>(rgb32f.rows);
+        const float sc = static_cast<float>(longSide) / std::max(sw, sh);
+        inW = roundToMultiple(sw * sc, 14);
+        inH = roundToMultiple(sh * sc, 14);
+    }
+
+    cv::Mat prepared;
+    if (letterbox) {
+        // Aspect-preserving resize into top-left of inW x inH canvas (ImageNet mean padded)
+        float sc = std::min(static_cast<float>(inW) / rgb32f.cols, static_cast<float>(inH) / rgb32f.rows);
+        validW = std::max(1, std::min(inW, static_cast<int>(std::lround(rgb32f.cols * sc))));
+        validH = std::max(1, std::min(inH, static_cast<int>(std::lround(rgb32f.rows * sc))));
+        cv::Mat rs;
+        cv::resize(rgb32f, rs, cv::Size(validW, validH), 0.0, 0.0, cv::INTER_AREA);
+        prepared.create(inH, inW, CV_32FC3);
+        prepared.setTo(cv::Scalar(kImageNetMean[0], kImageNetMean[1], kImageNetMean[2]));
+        rs.copyTo(prepared(cv::Rect(0, 0, validW, validH)));
+    } else {
+        validW = inW;
+        validH = inH;
+        if (rgb32f.cols == inW && rgb32f.rows == inH) prepared = rgb32f;
+        else {
+            int interp = (inW < rgb32f.cols || inH < rgb32f.rows) ? cv::INTER_AREA : cv::INTER_LINEAR;
+            cv::resize(rgb32f, prepared, cv::Size(inW, inH), 0.0, 0.0, interp);
+        }
+    }
+
+    const size_t plane = static_cast<size_t>(inH) * static_cast<size_t>(inW);
+    const int64_t shape[4] = {1, 3, inH, inW};
+    std::vector<float> bufF32;
+    std::vector<uint16_t> bufF16;
+    OrtValue* inTensor = nullptr;
+
+    if (s.inputElemType == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+        bufF16.resize(3 * plane);
+        for (int y = 0; y < inH; ++y) {
+            const cv::Vec3f* row = prepared.ptr<cv::Vec3f>(y);
+            const size_t off = static_cast<size_t>(y) * inW;
+            for (int x = 0; x < inW; ++x) {
+                bufF16[0 * plane + off + x] = floatToHalf((row[x][0] - kImageNetMean[0]) / kImageNetStd[0]);
+                bufF16[1 * plane + off + x] = floatToHalf((row[x][1] - kImageNetMean[1]) / kImageNetStd[1]);
+                bufF16[2 * plane + off + x] = floatToHalf((row[x][2] - kImageNetMean[2]) / kImageNetStd[2]);
+            }
+        }
+        if (!checkOrt(api_, api_.CreateTensorWithDataAsOrtValue(
+                cpuMemInfo_, bufF16.data(), bufF16.size() * sizeof(uint16_t),
+                shape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, &inTensor), outErr)) return false;
+    } else {
+        bufF32.resize(3 * plane);
+        for (int y = 0; y < inH; ++y) {
+            const cv::Vec3f* row = prepared.ptr<cv::Vec3f>(y);
+            const size_t off = static_cast<size_t>(y) * inW;
+            for (int x = 0; x < inW; ++x) {
+                bufF32[0 * plane + off + x] = (row[x][0] - kImageNetMean[0]) / kImageNetStd[0];
+                bufF32[1 * plane + off + x] = (row[x][1] - kImageNetMean[1]) / kImageNetStd[1];
+                bufF32[2 * plane + off + x] = (row[x][2] - kImageNetMean[2]) / kImageNetStd[2];
+            }
+        }
+        if (!checkOrt(api_, api_.CreateTensorWithDataAsOrtValue(
+                cpuMemInfo_, bufF32.data(), bufF32.size() * sizeof(float),
+                shape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inTensor), outErr)) return false;
+    }
+
+    // Choose output names
+    std::vector<const char*> outPtrs;
+    int idxA = 0, idxB = -1;
+    if (req.kind == ModelKind::Depth) {
+        int dIdx = -1, sIdx = -1;
+        for (size_t i = 0; i < s.outputNames.size(); ++i) {
+            std::string lo = toLowerAscii(s.outputNames[i]);
+            if (lo == "depth" || (dIdx < 0 && lo.find("depth") != std::string::npos)) dIdx = static_cast<int>(i);
+            if (lo == "sky" || (sIdx < 0 && lo.find("sky") != std::string::npos)) sIdx = static_cast<int>(i);
+        }
+        if (dIdx < 0) dIdx = 0;
+        outPtrs.push_back(s.outputNames[dIdx].c_str());
+        idxA = 0;
+        if (sIdx >= 0 && sIdx != dIdx) {
+            outPtrs.push_back(s.outputNames[sIdx].c_str());
+            idxB = 1;
+        }
+    } else if (req.kind == ModelKind::Panoptic) {
+        int cIdx = -1, mIdx = -1;
+        for (size_t i = 0; i < s.outputNames.size(); ++i) {
+            std::string lo = toLowerAscii(s.outputNames[i]);
+            if (lo.find("class") != std::string::npos) cIdx = static_cast<int>(i);
+            if (lo.find("mask") != std::string::npos) mIdx = static_cast<int>(i);
+        }
+        if (cIdx < 0 || mIdx < 0) {
+            api_.ReleaseValue(inTensor);
+            outErr = "Panoptic model missing class/mask logit outputs";
+            return false;
+        }
+        outPtrs.push_back(s.outputNames[cIdx].c_str());
+        outPtrs.push_back(s.outputNames[mIdx].c_str());
+        idxA = 0;
+        idxB = 1;
+    } else {
+        int subIdx = -1;
+        for (size_t i = 0; i < s.outputNames.size(); ++i) {
+            std::string lo = toLowerAscii(s.outputNames[i]);
+            if (lo == "output_image" || lo == "output" || lo == "mask" || lo == "matte") {
+                subIdx = static_cast<int>(i);
+                break;
+            }
+        }
+        if (subIdx < 0) subIdx = static_cast<int>(s.outputNames.size()) - 1;
+        outPtrs.push_back(s.outputNames[subIdx].c_str());
+        idxA = 0;
+    }
+
+    const char* inNamePtr = s.inputName.c_str();
+    std::vector<OrtValue*> outputs(outPtrs.size(), nullptr);
+    bool runOk = checkOrt(api_, api_.Run(s.session, nullptr, &inNamePtr, &inTensor, 1,
+                                         outPtrs.data(), outPtrs.size(), outputs.data()), outErr);
+    api_.ReleaseValue(inTensor);
+
+    if (!runOk) {
+        for (auto* v : outputs) if (v) api_.ReleaseValue(v);
+        return false;
+    }
+
+    auto extractTensor = [&](OrtValue* val, std::vector<int64_t>& dims, std::vector<float>& data, std::string& err) -> bool {
+        if (!val) { err = "Null output"; return false; }
+        OrtTensorTypeAndShapeInfo* info = nullptr;
+        if (!checkOrt(api_, api_.GetTensorTypeAndShape(val, &info), err)) return false;
+        ONNXTensorElementDataType et = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+        size_t nd = 0;
+        bool ok = checkOrt(api_, api_.GetTensorElementType(info, &et), err)
+               && checkOrt(api_, api_.GetDimensionsCount(info, &nd), err);
+        if (ok && nd > 0 && nd <= 8) {
+            dims.resize(nd, 1);
+            ok = checkOrt(api_, api_.GetDimensions(info, dims.data(), nd), err);
+        }
+        api_.ReleaseTensorTypeAndShapeInfo(info);
+        if (!ok || dims.empty()) { err = "Bad output shape"; return false; }
+
+        size_t total = 1;
+        for (int64_t d : dims) total *= static_cast<size_t>(std::max<int64_t>(1, d));
+        void* raw = nullptr;
+        if (!checkOrt(api_, api_.GetTensorMutableData(val, &raw), err) || !raw) return false;
+        data.resize(total);
+        if (et == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+            const uint16_t* s16 = static_cast<const uint16_t*>(raw);
+            for (size_t i = 0; i < total; ++i) data[i] = halfToFloat(s16[i]);
+        } else {
+            std::memcpy(data.data(), raw, total * sizeof(float));
+        }
+        return true;
+    };
+
+    std::vector<int64_t> dimsA, dimsB;
+    std::vector<float> dataA, dataB;
+    bool okA = extractTensor(outputs[idxA], dimsA, dataA, outErr);
+    bool okB = (idxB >= 0 && outputs[idxB]) ? extractTensor(outputs[idxB], dimsB, dataB, outErr) : false;
+    for (auto* v : outputs) if (v) api_.ReleaseValue(v);
+
+    if (!okA) return false;
+
+    if (req.kind == ModelKind::Subject) {
+        if (dimsA.size() < 2) { outErr = "Subject output rank < 2"; return false; }
+        int H = static_cast<int>(dimsA[dimsA.size() - 2]);
+        int W = static_cast<int>(dimsA[dimsA.size() - 1]);
+        size_t N = static_cast<size_t>(H) * W;
+        if (dataA.size() < N) { outErr = "Subject output truncated"; return false; }
+
+        float mn = dataA[0], mx = dataA[0];
+        for (size_t i = 1; i < N; ++i) {
+            if (dataA[i] < mn) mn = dataA[i];
+            if (dataA[i] > mx) mx = dataA[i];
+        }
+        bool isLogits = (mn < -0.05f || mx > 1.05f);
+        outMatte32f.create(H, W, CV_32FC1);
+        float* dst = outMatte32f.ptr<float>(0);
+        if (isLogits) {
+            for (size_t i = 0; i < N; ++i) {
+                float v = std::max(-30.0f, std::min(30.0f, dataA[i]));
+                dst[i] = 1.0f / (1.0f + std::exp(-v));
+            }
+        } else {
+            for (size_t i = 0; i < N; ++i) dst[i] = std::max(0.0f, std::min(1.0f, dataA[i]));
+        }
+        return true;
+    }
+
+    if (req.kind == ModelKind::Depth) {
+        if (dimsA.size() < 2) { outErr = "Depth output rank < 2"; return false; }
+        int H = static_cast<int>(dimsA[dimsA.size() - 2]);
+        int W = static_cast<int>(dimsA[dimsA.size() - 1]);
+        size_t N = static_cast<size_t>(H) * W;
+        bool hasSky = okB && dataB.size() >= N;
+
+        std::vector<float> logD(N);
+        std::vector<float> ground;
+        ground.reserve(N);
+        for (size_t i = 0; i < N; ++i) {
+            float ld = std::log(std::max(1e-4f, dataA[i]));
+            logD[i] = ld;
+            if (!hasSky || dataB[i] < 0.3f) ground.push_back(ld);
+        }
+        if (ground.size() < 16) ground = logD;
+
+        size_t iLo = static_cast<size_t>(ground.size() * 0.01);
+        size_t iHi = std::min(ground.size() - 1, static_cast<size_t>(ground.size() * 0.99));
+        std::nth_element(ground.begin(), ground.begin() + iLo, ground.end());
+        float lo = ground[iLo];
+        std::nth_element(ground.begin(), ground.begin() + iHi, ground.end());
+        float hi = ground[iHi];
+
+        constexpr float kMinSpan = 0.33647224f; // ln(1.4)
+        if ((hi - lo) < kMinSpan) {
+            float mid = 0.5f * (lo + hi);
+            lo = mid - 0.5f * kMinSpan;
+            hi = mid + 0.5f * kMinSpan;
+        }
+        float invSpan = 1.0f / std::max(1e-5f, hi - lo);
+
+        outMatte32f.create(H, W, CV_32FC1);
+        float* dst = outMatte32f.ptr<float>(0);
+        for (size_t i = 0; i < N; ++i) {
+            float d = std::max(0.0f, std::min(1.0f, (logD[i] - lo) * invSpan));
+            if (hasSky && req.skyToFar) {
+                float t = std::max(0.0f, std::min(1.0f, (dataB[i] - 0.2f) / 0.2f));
+                float sw = t * t * (3.0f - 2.0f * t);
+                d = d + (1.0f - d) * sw;
+            }
+            dst[i] = d;
+        }
+        return true;
+    }
+
+    // Panoptic (EoMT-S COCO Panoptic 640):
+    // dataA = class_queries_logits [1, Q, C] (C = 134: 133 classes + no-object)
+    // dataB = masks_queries_logits [1, Q, MH, MW]
+    if (!okB || dimsA.size() < 3 || dimsB.size() < 4) {
+        outErr = "Unexpected panoptic output shapes";
+        return false;
+    }
+    const int Q = static_cast<int>(dimsA[dimsA.size() - 2]);
+    const int C = static_cast<int>(dimsA[dimsA.size() - 1]);
+    const int MH = static_cast<int>(dimsB[dimsB.size() - 2]);
+    const int MW = static_cast<int>(dimsB[dimsB.size() - 1]);
+    if (Q <= 0 || C < 2 || MH <= 0 || MW <= 0) {
+        outErr = "Invalid panoptic dims";
+        return false;
+    }
+
+    struct ActiveQuery {
+        int q;
+        float probTarget;
+        float probAny;
+    };
+    std::vector<ActiveQuery> kept;
+    kept.reserve(Q);
+
+    for (int q = 0; q < Q; ++q) {
+        const float* logits = &dataA[static_cast<size_t>(q) * C];
+        float maxL = logits[0];
+        for (int c = 1; c < C; ++c) if (logits[c] > maxL) maxL = logits[c];
+
+        float sumExp = 0.0f;
+        int bestCls = 0;
+        float bestLogit = logits[0];
+        for (int c = 0; c < C - 1; ++c) {
+            if (logits[c] > bestLogit) {
+                bestLogit = logits[c];
+                bestCls = c;
+            }
+        }
+        for (int c = 0; c < C; ++c) sumExp += std::exp(logits[c] - maxL);
+        const float invSum = 1.0f / std::max(1e-8f, sumExp);
+        const float pNoObj = std::exp(logits[C - 1] - maxL) * invSum;
+        const float pBest = std::exp(bestLogit - maxL) * invSum;
+        const float pAny = 1.0f - pNoObj;
+
+        if (pAny < 0.20f || pBest < 0.15f) continue;
+
+        float pTarget = 0.0f;
+        if (matchesPanopticTarget(bestCls, req.panopticTarget)) {
+            pTarget = pBest;
+        }
+        kept.push_back(ActiveQuery{q, pTarget, pAny});
+    }
+
+    const size_t maskN = static_cast<size_t>(MH) * MW;
+    std::vector<float> num(maskN, 0.0f);
+    std::vector<float> den(maskN, 1e-4f);
+
+    for (const auto& aq : kept) {
+        const float* mPtr = &dataB[static_cast<size_t>(aq.q) * maskN];
+        for (size_t i = 0; i < maskN; ++i) {
+            float lv = std::max(-20.0f, std::min(20.0f, mPtr[i]));
+            float m = 1.0f / (1.0f + std::exp(-lv));
+            if (m < 0.02f) continue;
+            den[i] += aq.probAny * m;
+            if (aq.probTarget > 0.0f) num[i] += aq.probTarget * m;
+        }
+    }
+
+    cv::Mat fullMask(MH, MW, CV_32FC1);
+    float* dst = fullMask.ptr<float>(0);
+    for (size_t i = 0; i < maskN; ++i) {
+        // Gate by total foreground evidence so empty regions stay cleanly 0
+        float gate = std::min(1.0f, den[i] * 2.5f);
+        dst[i] = std::max(0.0f, std::min(1.0f, (num[i] / den[i]) * gate));
+    }
+
+    // Crop away letterbox padding to match original aspect ratio!
+    int cropW = std::max(1, std::min(MW, static_cast<int>(std::lround(static_cast<double>(validW) * MW / inW))));
+    int cropH = std::max(1, std::min(MH, static_cast<int>(std::lround(static_cast<double>(validH) * MH / inH))));
+    outMatte32f = fullMask(cv::Rect(0, 0, cropW, cropH)).clone();
+    return true;
+}
+
+std::string KinemaCore::diskCacheDir() {
+    const char* home = std::getenv("HOME");
+    if (!home || !*home) return "/tmp/kinema_cache";
+    return std::string(home) + "/.cache/kinema/masks";
+}
+
+std::string KinemaCore::diskCacheFile(const std::string& sig, int frameIdx, uint64_t frameHash) {
+    uint64_t sh = fnv1a64(sig.data(), sig.size());
+    std::ostringstream oss;
+    oss << diskCacheDir() << "/"
+        << std::hex << std::setw(16) << std::setfill('0') << sh
+        << "_f" << std::dec << frameIdx
+        << "_" << std::hex << (frameHash & 0xFFFFFFFFULL) << ".kmz";
+    return oss.str();
+}
+
+bool KinemaCore::cacheGet(const std::string& sig, int frameIdx, uint64_t frameHash,
+                          cv::Mat& outMatte32f, bool useDisk) {
+    const std::string key = sig + "#f" + std::to_string(frameIdx);
+    {
+        std::lock_guard<std::mutex> lk(cacheMutex_);
+        auto it = ramMap_.find(key);
+        if (it != ramMap_.end() && (frameHash == 0 || it->second->frameHash == frameHash)) {
+            ramLru_.splice(ramLru_.begin(), ramLru_, it->second);
+            it->second->matte8u.convertTo(outMatte32f, CV_32FC1, 1.0 / 255.0);
+            return true;
+        }
+    }
+
+    if (!useDisk || frameHash == 0) return false;
+
+    const std::string path = diskCacheFile(sig, frameIdx, frameHash);
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return false;
+
+    int32_t hdr[3] = {0, 0, 0}; // w, h, compSize
+    ifs.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if (!ifs || hdr[0] <= 0 || hdr[1] <= 0 || hdr[0] > 4096 || hdr[1] > 4096 || hdr[2] <= 0) return false;
+
+    std::vector<uint8_t> comp(static_cast<size_t>(hdr[2]));
+    ifs.read(reinterpret_cast<char*>(comp.data()), hdr[2]);
+    if (!ifs) return false;
+
+    cv::Mat m8(hdr[1], hdr[0], CV_8UC1);
+    uLongf dstLen = static_cast<uLongf>(hdr[0]) * static_cast<uLongf>(hdr[1]);
+    if (uncompress(m8.data, &dstLen, comp.data(), static_cast<uLong>(comp.size())) != Z_OK) return false;
+
+    m8.convertTo(outMatte32f, CV_32FC1, 1.0 / 255.0);
+    // Promote into RAM LRU
+    cachePut(sig, frameIdx, frameHash, outMatte32f, false);
+    return true;
+}
+
+void KinemaCore::cachePut(const std::string& sig, int frameIdx, uint64_t frameHash,
+                          const cv::Mat& matte32f, bool useDisk) {
+    if (matte32f.empty()) return;
+    cv::Mat m8;
+    matte32f.convertTo(m8, CV_8UC1, 255.0);
+
+    const std::string key = sig + "#f" + std::to_string(frameIdx);
+    {
+        std::lock_guard<std::mutex> lk(cacheMutex_);
+        auto it = ramMap_.find(key);
+        if (it != ramMap_.end()) {
+            it->second->frameHash = frameHash;
+            it->second->matte8u = m8;
+            ramLru_.splice(ramLru_.begin(), ramLru_, it->second);
+        } else {
+            ramLru_.push_front(CacheEntry{key, frameHash, m8});
+            ramMap_[key] = ramLru_.begin();
+            while (ramLru_.size() > maxRamEntries_) {
+                ramMap_.erase(ramLru_.back().key);
+                ramLru_.pop_back();
+            }
+        }
+    }
+
+    if (useDisk && frameHash != 0) {
+        std::error_code ec;
+        fs::create_directories(diskCacheDir(), ec);
+        if (!ec) {
+            uLong srcLen = static_cast<uLong>(m8.rows) * static_cast<uLong>(m8.cols);
+            uLongf dstLen = compressBound(srcLen);
+            std::vector<uint8_t> comp(dstLen);
+            if (compress2(comp.data(), &dstLen, m8.data, srcLen, 1) == Z_OK) {
+                std::ofstream ofs(diskCacheFile(sig, frameIdx, frameHash), std::ios::binary);
+                int32_t hdr[3] = {m8.cols, m8.rows, static_cast<int32_t>(dstLen)};
+                ofs.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+                ofs.write(reinterpret_cast<const char*>(comp.data()), static_cast<std::streamsize>(dstLen));
+            }
+        }
+    }
+}
+
+bool KinemaCore::verifyModel(const InferenceRequest& req, std::string& outStatus) {
+    std::lock_guard<std::mutex> lk(ortMutex_);
+    std::string err;
+    if (!ensureRuntimeLocked(err)) {
+        outStatus = "Runtime error: " + err;
+        return false;
+    }
+    std::string resolved = resolveModelPath(req.kind, req.modelsDir, req.customModelFile);
+    if (resolved.empty()) {
+        outStatus = "No matching .onnx model found (click Browse Models Folder)";
+        return false;
+    }
+    LoadedSession* s = getOrCreateSessionLocked(resolved, req.backend, err);
+    if (!s) {
+        outStatus = "Load failed: " + err;
+        return false;
+    }
+    outStatus = "Ready [" + s->activeProvider + "] " + fs::path(resolved).filename().string();
+    return true;
+}
+
+void KinemaCore::unloadAllSessions() {
+    std::lock_guard<std::mutex> lk(ortMutex_);
+    for (auto& s : sessions_) releaseSessionObjLocked(s);
+    sessions_.clear();
+}
+
+void KinemaCore::clearCache(bool alsoClearDisk) {
+    {
+        std::lock_guard<std::mutex> lk(cacheMutex_);
+        ramLru_.clear();
+        ramMap_.clear();
+    }
+    if (alsoClearDisk) {
+        std::error_code ec;
+        fs::remove_all(diskCacheDir(), ec);
+    }
+}
+
+size_t KinemaCore::ramCacheSize() const {
+    std::lock_guard<std::mutex> lk(cacheMutex_);
+    return ramLru_.size();
+}
+
+InferenceOutput KinemaCore::getOrInfer(const cv::Mat& rgb32f, const cv::Mat& luma32f, const InferenceRequest& req) {
+    InferenceOutput out;
+    if (rgb32f.empty() || rgb32f.type() != CV_32FC3) {
+        out.error = "Invalid RGB input";
+        return out;
+    }
+
+    const std::string resolved = resolveModelPath(req.kind, req.modelsDir, req.customModelFile);
+    if (resolved.empty()) {
+        out.error = "No matching .onnx model found";
+        return out;
+    }
+    out.modelName = fs::path(resolved).filename().string();
+
+    const std::string sig = buildSignature(req, resolved);
+    const uint64_t fHash = computeFrameHash(luma32f);
+
+    // 1. Direct exact cache hit (instant!)
+    if (cacheGet(sig, req.frameIndex, fHash, out.matte32f, req.useDiskCache)) {
+        out.ok = true;
+        out.fromCache = true;
+        out.provider = "Cached";
+        return out;
+    }
+
+    // 2. Optional Frame Stride acceleration: reuse nearest cached keyframe if within stride window
+    const int stride = std::max(1, std::min(4, req.frameStride));
+    if (stride > 1 && (req.frameIndex % stride) != 0) {
+        int prevKey = (req.frameIndex / stride) * stride;
+        int nextKey = prevKey + stride;
+        cv::Mat mPrev, mNext;
+        bool hasPrev = cacheGet(sig, prevKey, 0, mPrev, false);
+        bool hasNext = cacheGet(sig, nextKey, 0, mNext, false);
+        if (hasPrev && hasNext && mPrev.size() == mNext.size()) {
+            float alpha = static_cast<float>(req.frameIndex - prevKey) / static_cast<float>(stride);
+            cv::addWeighted(mPrev, 1.0f - alpha, mNext, alpha, 0.0, out.matte32f);
+            out.ok = true;
+            out.fromCache = true;
+            out.provider = "Stride Interp";
+            return out;
+        }
+        if (hasPrev) {
+            out.matte32f = mPrev;
+            out.ok = true;
+            out.fromCache = true;
+            out.provider = "Stride Reuse";
+            return out;
+        }
+    }
+
+    // 3. Run ONNX inference under runtime lock
+    std::lock_guard<std::mutex> lk(ortMutex_);
+    std::string err;
+    if (!ensureRuntimeLocked(err)) {
+        out.error = err;
+        return out;
+    }
+    LoadedSession* sess = getOrCreateSessionLocked(resolved, req.backend, err);
+    if (!sess) {
+        out.error = err;
+        return out;
+    }
+
+    cv::Mat matte;
+    if (!runSessionLocked(*sess, rgb32f, req, matte, err)) {
+        // Automatic fallback to CPU if GPU Run() fails on a specific model
+        if (sess->activeProvider.find("CPU") == std::string::npos && req.backend != ComputeBackend::CpuOnly) {
+            std::string fbErr;
+            LoadedSession* cpuSess = getOrCreateSessionLocked(resolved, ComputeBackend::CpuOnly, fbErr);
+            if (cpuSess && runSessionLocked(*cpuSess, rgb32f, req, matte, fbErr)) {
+                sess = cpuSess;
+            } else {
+                out.error = "Run failed: " + err;
+                return out;
+            }
+        } else {
+            out.error = "Run failed: " + err;
+            return out;
+        }
+    }
+
+    out.matte32f = matte;
+    out.ok = true;
+    out.fromCache = false;
+    out.provider = sess->activeProvider;
+
+    cachePut(sig, req.frameIndex, fHash, matte, req.useDiskCache);
+    return out;
+}
+
+cv::Mat KinemaCore::temporalBlendCached(const InferenceRequest& req, const std::string& modelSig,
+                                        int frameIdx, const cv::Mat& curMatte32f, float strength) {
+    const float t = std::max(0.0f, std::min(1.0f, strength));
+    if (t <= 0.005f || curMatte32f.empty()) return curMatte32f;
+
+    cv::Mat p1, p2;
+    bool has1 = cacheGet(modelSig, frameIdx - 1, 0, p1, false) && p1.size() == curMatte32f.size();
+    bool has2 = cacheGet(modelSig, frameIdx - 2, 0, p2, false) && p2.size() == curMatte32f.size();
+    if (!has1 && !has2) return curMatte32f;
+
+    cv::Mat out = curMatte32f.clone();
+    const size_t n = static_cast<size_t>(out.rows) * out.cols;
+    const float* curPtr = curMatte32f.ptr<float>(0);
+    const float* p1Ptr = has1 ? p1.ptr<float>(0) : nullptr;
+    const float* p2Ptr = has2 ? p2.ptr<float>(0) : nullptr;
+    float* dst = out.ptr<float>(0);
+
+    const float motionThresh = 0.24f;
+    for (size_t i = 0; i < n; ++i) {
+        float c = curPtr[i];
+        float acc = c;
+        float wSum = 1.0f;
+        if (p1Ptr) {
+            float d1 = std::abs(p1Ptr[i] - c);
+            float m1 = std::max(0.0f, 1.0f - d1 / motionThresh);
+            float w1 = t * 0.65f * m1 * m1;
+            acc += p1Ptr[i] * w1;
+            wSum += w1;
+        }
+        if (p2Ptr) {
+            float d2 = std::abs(p2Ptr[i] - c);
+            float m2 = std::max(0.0f, 1.0f - d2 / motionThresh);
+            float w2 = t * 0.35f * m2 * m2;
+            acc += p2Ptr[i] * w2;
+            wSum += w2;
+        }
+        dst[i] = acc / wSum;
+    }
+    return out;
+}
+
+} // namespace kinema

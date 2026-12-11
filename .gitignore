@@ -1,0 +1,4 @@
+build/
+*.spv
+*.kmz
+.DS_Store
