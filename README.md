@@ -10,11 +10,12 @@
 
 ## Included Effects (`VFX → Kinema`)
 
-All 5 plugins live inside **one single `Kinema.ofx.bundle`** and share **one ONNX Runtime GPU engine + one cross-plugin frame cache**. Stacking multiple Kinema effects on the same clip computes the AI 3D Depth Map **only once per frame**.
+All 6 plugins live inside **one single `Kinema.ofx.bundle`** and share **one ONNX Runtime GPU engine + one cross-plugin frame cache**. Stacking multiple Kinema effects on the same clip computes the AI 3D Depth Map **only once per frame**.
 
 | Plugin | Role | Default AI Model |
 |---|---|---|
-| **`Kinema Look`** *(Flagship)* | AI 3D Depth atmospheric light scattering, scene-adaptive window/lamp glow, 3-scale optical highlight bloom, 35mm warm film halation, filmic highlight roll-off, and optional organic grain — with optional AI People protection. | AI 3D Depth Map |
+| **`Kinema Look`** *(Flagship)* | AI 3D Depth atmospheric light scattering, scene-adaptive window/lamp glow, 3-scale optical highlight bloom, 35mm warm halation, **Medium Format 3D presence & optical lens character** (radial edge softness/CA, $\cos^4$ vignette, subtractive film dye density), and **analog celluloid imperfections** (multi-scale chroma grain, print toe, gate weave, flicker, dust) with one-click Format Presets & optional AI People protection. | AI 3D Depth Map |
+| **`Kinema Palette`** | Reference color-match & look-transfer tool: replicates tone curves and color palettes from any reference image (`PNG`/`JPG`/`BMP`/`TGA`/`HDR`) or connected `Reference` clip via **Oklab Optimal Transport 3D LUT (IDT)**, **Linear Optimal Transport (MKL)**, or **Split-Tone Palette Zones**, with flicker-free source locking, optional AI People skin protection, and 1-click **`.cube` 3D LUT export**. | None *(optional AI People skin protect)* |
 | **`Kinema 3D Relight`** | Computes 3D surface normals directly from the AI Depth Map to cast virtual **Directional Key**, **3D Point**, or **Rim / Backlight** illumination with soft half-Lambert wrap, specular sheen, and sculpted shadows. | AI 3D Depth Map |
 | **`Kinema Lens DOF`** | Metric-depth optical bokeh and keyframeable **Rack Focus**, with depth-ordered foreground/background occlusion protection, specular bokeh highlight bloom, anamorphic oval squeeze, and anti-hunt Focus Point lock. | AI 3D Depth Map |
 | **`Kinema Subject Accent`** | Subtle figure-ground separation: gently lift, warm, and add clarity to foreground subjects while darkening, cooling, desaturating, or softening the background. | AI 3D Depth Map *(or AI People / Subject)* |
@@ -83,7 +84,7 @@ Contributions, bug reports, new optical effects, performance improvements, and p
 ## License & Third-Party Notices
 - Kinema Effects Suite source code is licensed under the **[MIT License](LICENSE)**.
 - OpenFX API headers in `third_party/openfx/include/` are licensed under the **[BSD-3-Clause License](third_party/openfx/LICENSE)** by the OpenFX project.
-- Uses **OpenCV** (Apache-2.0), **zlib** (zlib License), and dynamically loads **ONNX Runtime** (MIT) and **Dawn WebGPU** (BSD-3-Clause) at runtime.
+- Uses **OpenCV** (Apache-2.0), **zlib** (zlib License), **stb_image** (MIT / Public Domain), and dynamically loads **ONNX Runtime** (MIT) and **Dawn WebGPU** (BSD-3-Clause) at runtime.
 - Individual `.onnx` model weights brought by the user remain subject to their respective authors' licenses.
 
 ## Disclaimer

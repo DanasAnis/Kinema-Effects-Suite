@@ -17,11 +17,12 @@ static HostSuites gSuites;
 
 constexpr const char* kName      = "Kinema Look";
 constexpr const char* kShortName = "KinemaLook";
-constexpr const char* kLongName  = "Kinema Look - AI Depth Atmosphere, Bloom & Filmic Halation";
+constexpr const char* kLongName  = "Kinema Look - AI Depth Atmosphere, Medium Format Optics & Analog Film";
 constexpr const char* kGrouping  = "Kinema";
 constexpr const char* kId        = "com.kinema.ofx.Look";
 
-constexpr const char* kProtectPeople = "protectPeople";
+constexpr const char* kFormatPreset   = "formatPreset";
+constexpr const char* kProtectPeople  = "protectPeople";
 constexpr const char* kDepthNear     = "depthNear";
 constexpr const char* kDepthFar      = "depthFar";
 constexpr const char* kHazeDensity   = "hazeDensity";
@@ -35,7 +36,17 @@ constexpr const char* kBloomThresh   = "bloomThresh";
 constexpr const char* kBloomSpread   = "bloomSpread";
 constexpr const char* kHalation      = "halationAmount";
 constexpr const char* kFilmicRoll    = "filmicRolloff";
+constexpr const char* kMfPop         = "mediumFormatPop";
+constexpr const char* kSubDensity    = "subtractiveDensity";
+constexpr const char* kLensSoft      = "lensSoftness";
+constexpr const char* kLensVig       = "lensVignette";
+constexpr const char* kPrintToe      = "printToe";
 constexpr const char* kFilmGrain     = "filmGrain";
+constexpr const char* kGrainSize     = "grainSize";
+constexpr const char* kGrainChroma   = "grainChroma";
+constexpr const char* kGateWeave     = "gateWeave";
+constexpr const char* kFilmFlicker   = "filmFlicker";
+constexpr const char* kFilmDust      = "filmDust";
 constexpr const char* kMasterMix     = "masterMix";
 constexpr const char* kViewMode      = "viewMode";
 
@@ -72,8 +83,8 @@ OfxStatus onDescribe(OfxImageEffectHandle eff) {
     gSuites.prop->propSetString(props, kOfxPropShortLabel, 0, kShortName);
     gSuites.prop->propSetString(props, kOfxPropLongLabel, 0, kLongName);
     gSuites.prop->propSetString(props, kOfxPropPluginDescription, 0,
-        "Kinema Look: AI 3D Depth atmospheric light scatter, 3-scale optical highlight bloom, "
-        "35mm warm film halation, and subtle grain — designed to pair with your NLE's color grading tools.");
+        "Kinema Look: AI 3D Depth atmospheric light scatter, 3-scale optical bloom, 35mm warm halation, "
+        "Medium Format depth-weighted presence/optics, and analog celluloid grain, weave & flicker.");
     gSuites.prop->propSetString(props, kOfxImageEffectPluginPropGrouping, 0, kGrouping);
     gSuites.prop->propSetString(props, kOfxImageEffectPropSupportedContexts, 0, kOfxImageEffectContextFilter);
     gSuites.prop->propSetString(props, kOfxImageEffectPropSupportedPixelDepths, 0, kOfxBitDepthFloat);
@@ -101,6 +112,16 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff) {
     gSuites.effect->getParamSet(eff, &pSet);
     OfxPropertySetHandle p = nullptr;
 
+    gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kFormatPreset, &p);
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Format & Film Preset");
+    gSuites.prop->propSetString(p, kOfxParamPropHint, 0, "One-click starting character for Medium Format optics or Analog Celluloid (updates sliders below)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Custom / Clean Optics");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "65mm Medium Format Cinema");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "35mm Kodak Motion Picture");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "16mm Indie Celluloid");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 4, "Vintage Soft Portrait");
+    gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+
     gSuites.defineBool(pSet, kProtectPeople, "Protect People (AI EoMT-S)",
                        "Keep foreground people crisp and un-fogged while haze wraps cleanly behind them", 0);
     gSuites.defineDouble(pSet, kDepthNear,    "Near Clear Zone", "Depth below this stays crystal clear", 0.18, 0.0, 0.95, 0.0, 0.9, true);
@@ -116,8 +137,23 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff) {
     gSuites.defineDouble(pSet, kBloomSpread,  "Bloom Spread",    "Radius multiplier for optical glow", 1.0, 0.25, 2.5, 0.3, 2.0, true);
     gSuites.defineDouble(pSet, kHalation,     "35mm Warm Halation", "Warm red-orange film halation around bright edges", 0.25, 0.0, 1.5, 0.0, 1.0, true);
     gSuites.defineDouble(pSet, kFilmicRoll,   "Filmic Highlight Roll-Off", "Soft cinema highlight shoulder", 0.65, 0.0, 1.0, 0.0, 1.0, false);
-    gSuites.defineDouble(pSet, kFilmGrain,    "Organic Film Grain", "Subtle filmic texture", 0.0, 0.0, 0.05, 0.0, 0.03, false);
-    gSuites.defineDouble(pSet, kMasterMix,    "Master Mix",      "Blend original vs final haze", 1.0, 0.0, 1.0, 0.0, 1.0, true);
+
+    // Medium Format & Cinema Optics Character
+    gSuites.defineDouble(pSet, kMfPop,        "Medium Format 3D Pop", "Depth-weighted sculptural micro-presence on foreground & silky background texture falloff", 0.0, 0.0, 1.0, 0.0, 1.0, true);
+    gSuites.defineDouble(pSet, kSubDensity,   "Film Dye Density", "Photochemical subtractive color density (rich deep hues without digital neon glow)", 0.0, 0.0, 1.0, 0.0, 1.0, true);
+    gSuites.defineDouble(pSet, kLensSoft,     "Lens Edge Softness & CA", "Subtle radial field-curvature corner softness and micro chromatic aberration", 0.0, 0.0, 1.0, 0.0, 1.0, true);
+    gSuites.defineDouble(pSet, kLensVig,      "Optical Lens Vignette", "Natural cos^4 medium-format / cinema lens illumination falloff", 0.0, 0.0, 1.0, 0.0, 1.0, true);
+
+    // Analog Celluloid Nature & Imperfections
+    gSuites.defineDouble(pSet, kPrintToe,     "Analog Print Toe Lift", "Soft matte analog black floor instead of sterile digital zero", 0.0, 0.0, 1.0, 0.0, 1.0, true);
+    gSuites.defineDouble(pSet, kFilmGrain,    "Organic Celluloid Grain", "Multi-scale film grain with H&D tonal response curve", 0.0, 0.0, 0.08, 0.0, 0.04, false);
+    gSuites.defineDouble(pSet, kGrainSize,    "Grain Clump Size", "0.8 = fine 65mm Medium Format, 1.25 = 35mm cinema, 2.1 = 16mm", 1.25, 0.75, 2.5, 0.75, 2.3, false);
+    gSuites.defineDouble(pSet, kGrainChroma,  "Grain Dye Chroma", "0 = pure B&W silver halide, 0.35 = 35mm color negative, 1.0 = vivid dye clouds", 0.35, 0.0, 1.0, 0.0, 1.0, false);
+    gSuites.defineDouble(pSet, kGateWeave,    "Analog Gate Weave", "Subtle deterministic mechanical film gate micro-drift", 0.0, 0.0, 1.0, 0.0, 1.0, false);
+    gSuites.defineDouble(pSet, kFilmFlicker,  "Shutter / Lamp Flicker", "Subtle organic low-frequency exposure breathing", 0.0, 0.0, 1.0, 0.0, 1.0, false);
+    gSuites.defineDouble(pSet, kFilmDust,     "Archival Dust & Fibers", "Sparse 1-frame organic film dust specks and micro-hairs", 0.0, 0.0, 1.0, 0.0, 1.0, false);
+
+    gSuites.defineDouble(pSet, kMasterMix,    "Master Mix",      "Blend original vs final Kinema Look", 1.0, 0.0, 1.0, 0.0, 1.0, true);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kViewMode, &p);
     gSuites.prop->propSetString(p, kOfxPropLabel, 0, "View Mode");
@@ -186,6 +222,73 @@ OfxStatus onInstanceChanged(OfxImageEffectHandle inst, OfxPropertySetHandle inAr
     if (gSuites.effect->getParamSet(inst, &pSet) != kOfxStatOK || !pSet) return kOfxStatReplyDefault;
     double time = 0.0;
     gSuites.prop->propGetDouble(inArgs, kOfxPropTime, 0, &time);
+
+    if (std::strcmp(name, kFormatPreset) == 0) {
+        int preset = gSuites.getInt(pSet, kFormatPreset, time, 0);
+        if (preset == 1) {
+            // 65mm Medium Format Cinema: sculptural 3D pop, silky falloff, fine grain, natural vignette
+            gSuites.setDouble(pSet, kMfPop,       0.58);
+            gSuites.setDouble(pSet, kSubDensity,  0.32);
+            gSuites.setDouble(pSet, kLensSoft,    0.22);
+            gSuites.setDouble(pSet, kLensVig,     0.32);
+            gSuites.setDouble(pSet, kPrintToe,    0.10);
+            gSuites.setDouble(pSet, kFilmGrain,   0.008);
+            gSuites.setDouble(pSet, kGrainSize,   0.85);
+            gSuites.setDouble(pSet, kGrainChroma, 0.22);
+            gSuites.setDouble(pSet, kGateWeave,   0.0);
+            gSuites.setDouble(pSet, kFilmFlicker, 0.0);
+            gSuites.setDouble(pSet, kFilmDust,    0.0);
+            gSuites.setDouble(pSet, kHalation,    0.18);
+            gSuites.setDouble(pSet, kFilmicRoll,  0.78);
+        } else if (preset == 2) {
+            // 35mm Kodak Motion Picture: warm halation, rich subtractive dyes, classic 35mm grain & subtle weave
+            gSuites.setDouble(pSet, kMfPop,       0.20);
+            gSuites.setDouble(pSet, kSubDensity,  0.48);
+            gSuites.setDouble(pSet, kLensSoft,    0.28);
+            gSuites.setDouble(pSet, kLensVig,     0.36);
+            gSuites.setDouble(pSet, kPrintToe,    0.22);
+            gSuites.setDouble(pSet, kFilmGrain,   0.018);
+            gSuites.setDouble(pSet, kGrainSize,   1.30);
+            gSuites.setDouble(pSet, kGrainChroma, 0.38);
+            gSuites.setDouble(pSet, kGateWeave,   0.18);
+            gSuites.setDouble(pSet, kFilmFlicker, 0.16);
+            gSuites.setDouble(pSet, kFilmDust,    0.05);
+            gSuites.setDouble(pSet, kHalation,    0.42);
+            gSuites.setDouble(pSet, kFilmicRoll,  0.75);
+        } else if (preset == 3) {
+            // 16mm Indie Celluloid: organic clumps, noticeable gate weave/flicker, dust & matte print toe
+            gSuites.setDouble(pSet, kMfPop,       0.08);
+            gSuites.setDouble(pSet, kSubDensity,  0.55);
+            gSuites.setDouble(pSet, kLensSoft,    0.45);
+            gSuites.setDouble(pSet, kLensVig,     0.48);
+            gSuites.setDouble(pSet, kPrintToe,    0.38);
+            gSuites.setDouble(pSet, kFilmGrain,   0.032);
+            gSuites.setDouble(pSet, kGrainSize,   2.05);
+            gSuites.setDouble(pSet, kGrainChroma, 0.50);
+            gSuites.setDouble(pSet, kGateWeave,   0.42);
+            gSuites.setDouble(pSet, kFilmFlicker, 0.35);
+            gSuites.setDouble(pSet, kFilmDust,    0.25);
+            gSuites.setDouble(pSet, kHalation,    0.55);
+            gSuites.setDouble(pSet, kFilmicRoll,  0.82);
+        } else if (preset == 4) {
+            // Vintage Soft Portrait: dreamy corner softness, soft bloom, medium format presence, delicate grain
+            gSuites.setDouble(pSet, kMfPop,       0.42);
+            gSuites.setDouble(pSet, kSubDensity,  0.26);
+            gSuites.setDouble(pSet, kLensSoft,    0.58);
+            gSuites.setDouble(pSet, kLensVig,     0.42);
+            gSuites.setDouble(pSet, kPrintToe,    0.28);
+            gSuites.setDouble(pSet, kFilmGrain,   0.012);
+            gSuites.setDouble(pSet, kGrainSize,   1.05);
+            gSuites.setDouble(pSet, kGrainChroma, 0.25);
+            gSuites.setDouble(pSet, kGateWeave,   0.08);
+            gSuites.setDouble(pSet, kFilmFlicker, 0.08);
+            gSuites.setDouble(pSet, kFilmDust,    0.0);
+            gSuites.setDouble(pSet, kHalation,    0.32);
+            gSuites.setDouble(pSet, kFilmicRoll,  0.85);
+        }
+        gSuites.bumpInt(pSet, kRefreshRev);
+        return kOfxStatOK;
+    }
 
     if (std::strcmp(name, kBrowseDirBtn) == 0) {
         std::string chosen = KinemaCore::openLinuxPicker(true, gSuites.getString(pSet, kModelsDir));
@@ -286,11 +389,21 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
     hp.bloomAmount    = static_cast<float>(gSuites.getDouble(pSet, kBloomAmount, time, 0.55));
     hp.bloomThresh    = static_cast<float>(gSuites.getDouble(pSet, kBloomThresh, time, 0.68));
     hp.bloomSpread    = static_cast<float>(gSuites.getDouble(pSet, kBloomSpread, time, 1.0));
-    hp.halationAmount = static_cast<float>(gSuites.getDouble(pSet, kHalation, time, 0.25));
-    hp.filmicRolloff  = static_cast<float>(gSuites.getDouble(pSet, kFilmicRoll, time, 0.65));
-    hp.filmGrain      = static_cast<float>(gSuites.getDouble(pSet, kFilmGrain, time, 0.0));
-    hp.frameSeed      = req.frameIndex;
-    hp.masterMix      = static_cast<float>(gSuites.getDouble(pSet, kMasterMix, time, 1.0));
+    hp.halationAmount     = static_cast<float>(gSuites.getDouble(pSet, kHalation, time, 0.25));
+    hp.filmicRolloff      = static_cast<float>(gSuites.getDouble(pSet, kFilmicRoll, time, 0.65));
+    hp.mediumFormatPop    = static_cast<float>(gSuites.getDouble(pSet, kMfPop, time, 0.0));
+    hp.subtractiveDensity = static_cast<float>(gSuites.getDouble(pSet, kSubDensity, time, 0.0));
+    hp.lensSoftness       = static_cast<float>(gSuites.getDouble(pSet, kLensSoft, time, 0.0));
+    hp.lensVignette       = static_cast<float>(gSuites.getDouble(pSet, kLensVig, time, 0.0));
+    hp.printToe           = static_cast<float>(gSuites.getDouble(pSet, kPrintToe, time, 0.0));
+    hp.filmGrain          = static_cast<float>(gSuites.getDouble(pSet, kFilmGrain, time, 0.0));
+    hp.grainSize          = static_cast<float>(gSuites.getDouble(pSet, kGrainSize, time, 1.25));
+    hp.grainChroma        = static_cast<float>(gSuites.getDouble(pSet, kGrainChroma, time, 0.35));
+    hp.gateWeave          = static_cast<float>(gSuites.getDouble(pSet, kGateWeave, time, 0.0));
+    hp.filmFlicker        = static_cast<float>(gSuites.getDouble(pSet, kFilmFlicker, time, 0.0));
+    hp.filmDust           = static_cast<float>(gSuites.getDouble(pSet, kFilmDust, time, 0.0));
+    hp.frameSeed          = req.frameIndex;
+    hp.masterMix          = static_cast<float>(gSuites.getDouble(pSet, kMasterMix, time, 1.0));
 
     const int viewMode = std::clamp(gSuites.getInt(pSet, kViewMode, time, 0), 0, 3);
     cv::Mat outRgb, bloomOnly;

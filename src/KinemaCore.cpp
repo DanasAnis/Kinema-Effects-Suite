@@ -268,6 +268,71 @@ std::string KinemaCore::openLinuxPicker(bool pickDirectory, const std::string& s
     return {};
 }
 
+std::string KinemaCore::openLinuxFileDialog(const std::string& title, const std::string& startPath,
+                                            const std::string& kdialogFilter, const std::string& zenityFilter,
+                                            bool saveDialog) {
+    auto execTool = [](const std::vector<std::string>& args) -> std::pair<bool, std::string> {
+        int pipefd[2];
+        if (pipe(pipefd) != 0) return {false, {}};
+        pid_t pid = fork();
+        if (pid < 0) {
+            close(pipefd[0]);
+            close(pipefd[1]);
+            return {false, {}};
+        }
+        if (pid == 0) {
+            close(pipefd[0]);
+            dup2(pipefd[1], STDOUT_FILENO);
+            close(pipefd[1]);
+            FILE* devnull = std::fopen("/dev/null", "w");
+            if (devnull) {
+                dup2(fileno(devnull), STDERR_FILENO);
+                std::fclose(devnull);
+            }
+            std::vector<char*> argv;
+            argv.reserve(args.size() + 1);
+            for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+            argv.push_back(nullptr);
+            execvp(argv[0], argv.data());
+            _exit(127);
+        }
+        close(pipefd[1]);
+        std::string out;
+        char buf[512];
+        ssize_t n = 0;
+        while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) out.append(buf, static_cast<size_t>(n));
+        close(pipefd[0]);
+        int st = 0;
+        waitpid(pid, &st, 0);
+        if (!WIFEXITED(st)) return {false, {}};
+        int code = WEXITSTATUS(st);
+        if (code == 127) return {false, {}};
+        while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+        return {true, (code == 0) ? out : std::string{}};
+    };
+
+    std::string init = expandHome(startPath);
+    if (init.empty()) {
+        const char* home = std::getenv("HOME");
+        init = (home && *home) ? std::string(home) : std::string("/");
+    }
+
+    if (saveDialog) {
+        auto r1 = execTool({"kdialog", "--title", title, "--getsavefilename", init, kdialogFilter});
+        if (r1.first) return r1.second;
+        auto r2 = execTool({"zenity", "--file-selection", "--save", "--confirm-overwrite",
+                            "--title=" + title, "--file-filter=" + zenityFilter, "--filename=" + init});
+        if (r2.first) return r2.second;
+    } else {
+        auto r1 = execTool({"kdialog", "--title", title, "--getopenfilename", init, kdialogFilter});
+        if (r1.first) return r1.second;
+        auto r2 = execTool({"zenity", "--file-selection",
+                            "--title=" + title, "--file-filter=" + zenityFilter, "--filename=" + init});
+        if (r2.first) return r2.second;
+    }
+    return {};
+}
+
 uint64_t KinemaCore::computeFrameHash(const cv::Mat& luma32f) {
     if (luma32f.empty()) return 0;
     cv::Mat tiny;

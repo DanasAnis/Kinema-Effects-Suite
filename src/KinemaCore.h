@@ -73,6 +73,11 @@ public:
     // Launch native Linux folder or .onnx file picker (kdialog with zenity fallback).
     static std::string openLinuxPicker(bool pickDirectory, const std::string& startDir);
 
+    // Launch native Linux open/save file dialog with custom title & filter (kdialog with zenity fallback).
+    static std::string openLinuxFileDialog(const std::string& title, const std::string& startPath,
+                                           const std::string& kdialogFilter, const std::string& zenityFilter,
+                                           bool saveDialog = false);
+
     // Compute fast perceptual thumbnail hash of a frame (distinguishes clips while staying stable per frame).
     static uint64_t computeFrameHash(const cv::Mat& luma32f);
 

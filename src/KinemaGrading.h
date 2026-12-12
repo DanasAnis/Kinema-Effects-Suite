@@ -76,7 +76,21 @@ struct CinematicHazeParams {
     float bloomSpread = 1.0f;       // [0.25..2.5] scales 3-octave pyramid
     float halationAmount = 0.25f;   // [0..1.5] warm 35mm red-orange edge halation
     float filmicRolloff = 0.65f;    // [0..1] soft filmic highlight shoulder
-    float filmGrain = 0.0f;         // [0..0.05] optional subtle organic grain
+
+    // Medium Format / Cinema Optics Character
+    float mediumFormatPop = 0.0f;    // [0..1] depth-weighted sculptural micro-presence & silky bg falloff
+    float subtractiveDensity = 0.0f; // [0..1] photochemical dye density (deepens saturated colors naturally)
+    float lensSoftness = 0.0f;       // [0..1] subtle radial corner softness & lateral micro-CA
+    float lensVignette = 0.0f;       // [0..1] natural cos^4 optical light falloff
+
+    // Analog Celluloid Nature & Imperfections
+    float printToe = 0.0f;           // [0..1] soft analog matte black toe lift
+    float filmGrain = 0.0f;          // [0..0.06] organic multi-scale celluloid grain amount
+    float grainSize = 1.25f;         // [0.75..2.5] clump size (0.8=65mm MF, 1.25=35mm, 2.1=16mm)
+    float grainChroma = 0.35f;       // [0..1] 0=monochrome silver, 0.35=35mm color neg, 1=vivid dye clouds
+    float gateWeave = 0.0f;          // [0..1] deterministic mechanical film gate micro-drift
+    float filmFlicker = 0.0f;        // [0..1] subtle deterministic shutter/lamp exposure breathing
+    float filmDust = 0.0f;           // [0..1] sparse 1-frame archival dust specks & micro-fibers
     int frameSeed = 0;
 
     float masterMix = 1.0f;

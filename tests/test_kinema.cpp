@@ -2,6 +2,7 @@
 #include "KinemaGrading.h"
 #include "KinemaMatte.h"
 #include "KinemaOptics.h"
+#include "KinemaPalette.h"
 #include "ofxCore.h"
 
 #include <opencv2/imgproc.hpp>
@@ -9,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <dlfcn.h>
+#include <filesystem>
 #include <iostream>
 
 using namespace kinema;
@@ -59,11 +61,11 @@ int main(int argc, char** argv) {
         }
         auto numFn = reinterpret_cast<int(*)()>(dlsym(h, "OfxGetNumberOfPlugins"));
         auto getFn = reinterpret_cast<OfxPlugin*(*)(int)>(dlsym(h, "OfxGetPlugin"));
-        if (!numFn || !getFn || numFn() != 5) {
-            std::cerr << "FAIL: Expected 5 OFX plugins, got " << (numFn ? numFn() : -1) << "\n";
+        if (!numFn || !getFn || numFn() != 6) {
+            std::cerr << "FAIL: Expected 6 OFX plugins, got " << (numFn ? numFn() : -1) << "\n";
             return 1;
         }
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < 6; ++i) {
             OfxPlugin* p = getFn(i);
             std::cout << "PASS: Plugin[" << i << "] -> " << p->pluginIdentifier
                       << " v" << p->pluginVersionMajor << "." << p->pluginVersionMinor << "\n";
@@ -172,18 +174,93 @@ int main(int argc, char** argv) {
         okRelight = !relit.empty() && !nVis.empty() && !lOnly.empty();
         std::cout << (okRelight ? "PASS" : "FAIL") << " [Kinema 3D Relight 720p] time=" << msRel << "ms\n";
 
-        // AI Cinematic Haze + Halation
+        // AI Cinematic Haze + Halation + Medium Format + Analog Film Imperfections
         auto th0 = std::chrono::steady_clock::now();
         CinematicHazeParams hp;
-        hp.halationAmount = 0.4f;
-        hp.filmGrain = 0.01f;
+        hp.halationAmount     = 0.4f;
+        hp.mediumFormatPop    = 0.55f;
+        hp.subtractiveDensity = 0.40f;
+        hp.lensSoftness       = 0.35f;
+        hp.lensVignette       = 0.35f;
+        hp.printToe           = 0.20f;
+        hp.filmGrain          = 0.018f;
+        hp.grainSize          = 1.35f;
+        hp.grainChroma        = 0.40f;
+        hp.gateWeave          = 0.25f;
+        hp.filmFlicker        = 0.20f;
+        hp.filmDust           = 0.20f;
+        hp.frameSeed          = 12;
         cv::Mat bOnly;
         cv::Mat hazed = renderCinematicHaze(rgb, depthFull, hp, &bOnly);
         auto th1 = std::chrono::steady_clock::now();
         double msHaze = std::chrono::duration<double, std::milli>(th1 - th0).count();
-        okHaze = !hazed.empty() && !bOnly.empty();
-        std::cout << (okHaze ? "PASS" : "FAIL") << " [Kinema Cinematic Haze 720p] time=" << msHaze << "ms\n";
+        double hmn = 0, hmx = 0;
+        cv::minMaxLoc(hazed, &hmn, &hmx);
+        okHaze = !hazed.empty() && !bOnly.empty() && std::isfinite(hmn) && std::isfinite(hmx);
+        std::cout << (okHaze ? "PASS" : "FAIL") << " [Kinema Look + Analog/MF 720p] time=" << msHaze
+                  << "ms range=[" << hmn << ", " << hmx << "]\n";
     }
 
-    return (ok1 && ok2 && ok3 && okDof && okAccent && okRelight && okHaze) ? 0 : 1;
+    // 3. Test Kinema Palette (IDT, MKL, Split-Tone Zones + People Protect + .cube Export)
+    bool okPalette = true;
+    {
+        // Build a warm-amber / teal-shadow stylized reference frame
+        cv::Mat refImg(256, 256, CV_32FC3);
+        for (int y = 0; y < 256; ++y) {
+            float fy = static_cast<float>(y) / 255.0f;
+            cv::Vec3f* r = refImg.ptr<cv::Vec3f>(y);
+            for (int x = 0; x < 256; ++x) {
+                if (fy < 0.5f) {
+                    // Warm golden highlights
+                    r[x] = cv::Vec3f(0.88f, 0.72f - 0.12f * fy, 0.42f);
+                } else {
+                    // Deep cinematic teal shadows
+                    float g = (fy - 0.5f) * 2.0f;
+                    r[x] = cv::Vec3f(0.08f + 0.08f * g, 0.24f + 0.14f * g, 0.28f + 0.16f * g);
+                }
+            }
+        }
+
+        const char* mNames[3] = {"IDT", "MKL", "SplitTone"};
+        PaletteParams pp;
+        pp.lumaStrength = 0.75f;
+        pp.chromaStrength = 0.85f;
+        pp.gamutGuard = 0.50f;
+        pp.masterMix = 1.0f;
+
+        Lut3D lastLut;
+        for (int m = 0; m < 3; ++m) {
+            auto tp0 = std::chrono::steady_clock::now();
+            Lut3D lut = solvePaletteLut(rgb, refImg, static_cast<PaletteMethod>(m), pp.gamutGuard, 17);
+            auto tp1 = std::chrono::steady_clock::now();
+            cv::Mat matched = applyPaletteLut(rgb, lut, pp);
+            auto tp2 = std::chrono::steady_clock::now();
+            double msSolve = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+            double msApply = std::chrono::duration<double, std::milli>(tp2 - tp1).count();
+            double mn = 0, mx = 0;
+            cv::minMaxLoc(matched, &mn, &mx);
+            cv::Scalar diffMean = cv::mean(cv::abs(matched - rgb));
+            double avgShift = (diffMean[0] + diffMean[1] + diffMean[2]) / 3.0;
+            bool okM = lut.valid() && !matched.empty() && std::isfinite(mn) && std::isfinite(mx) && avgShift > 0.01;
+            okPalette = okPalette && okM;
+            std::cout << (okM ? "PASS" : "FAIL") << " [Kinema Palette " << mNames[m]
+                      << " 720p] solve=" << msSolve << "ms apply=" << msApply
+                      << "ms meanShift=" << avgShift << " range=[" << mn << ", " << mx << "]\n";
+            if (m == 0) lastLut = lut;
+        }
+
+        // Verify .cube export
+        std::string tmpCube = "/tmp/kinema_test_palette.cube";
+        std::string err;
+        bool okExport = exportCubeLut(tmpCube, lastLut, pp, "KinemaTest", &err);
+        if (okExport) {
+            auto sz = std::filesystem::file_size(tmpCube);
+            okExport = (sz > 50000);
+            std::filesystem::remove(tmpCube);
+        }
+        okPalette = okPalette && okExport;
+        std::cout << (okExport ? "PASS" : "FAIL") << " [Kinema Palette .cube export]\n";
+    }
+
+    return (ok1 && ok2 && ok3 && okDof && okAccent && okRelight && okHaze && okPalette) ? 0 : 1;
 }

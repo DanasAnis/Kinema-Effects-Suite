@@ -4,7 +4,7 @@ extern "C" {
 
 __attribute__((visibility("default")))
 int OfxGetNumberOfPlugins(void) {
-    return 5;
+    return 6;
 }
 
 __attribute__((visibility("default")))
@@ -15,6 +15,7 @@ OfxPlugin* OfxGetPlugin(int nth) {
         case 2: return kinema::getSubjectAccentPlugin();
         case 3: return kinema::getRelight3DPlugin();
         case 4: return kinema::getCinematicHazePlugin();
+        case 5: return kinema::getPalettePlugin();
         default: return nullptr;
     }
 }

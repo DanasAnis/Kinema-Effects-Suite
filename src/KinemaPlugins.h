@@ -64,6 +64,20 @@ struct HostSuites {
         }
     }
 
+    void setDouble(OfxParamSetHandle pSet, const char* name, double val) const {
+        OfxParamHandle h = nullptr;
+        if (param->paramGetHandle(pSet, name, &h, nullptr) == kOfxStatOK && h) {
+            param->paramSetValue(h, val);
+        }
+    }
+
+    void setInt(OfxParamSetHandle pSet, const char* name, int val) const {
+        OfxParamHandle h = nullptr;
+        if (param->paramGetHandle(pSet, name, &h, nullptr) == kOfxStatOK && h) {
+            param->paramSetValue(h, val);
+        }
+    }
+
     void bumpInt(OfxParamSetHandle pSet, const char* name) const {
         OfxParamHandle h = nullptr;
         if (param->paramGetHandle(pSet, name, &h, nullptr) == kOfxStatOK && h) {
@@ -125,5 +139,6 @@ OfxPlugin* getLensDofPlugin();
 OfxPlugin* getSubjectAccentPlugin();
 OfxPlugin* getRelight3DPlugin();
 OfxPlugin* getCinematicHazePlugin();
+OfxPlugin* getPalettePlugin();
 
 } // namespace kinema

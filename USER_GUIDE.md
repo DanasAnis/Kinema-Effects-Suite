@@ -61,6 +61,25 @@ Sharp binary cutouts on video can reveal slight outline seams on hair or fast mo
 
 ---
 
+### Recipe D — Medium Format Sensor & Analog Celluloid Character (`Kinema Look`)
+`Kinema Look` includes a **Format & Film Preset** dropdown that auto-populates physical optics and film imperfections (all default to `0.0` so clean projects have zero extra cost):
+- **`65mm Medium Format Cinema`**: Combines depth-weighted **`Medium Format 3D Pop`** (halo-free sculptural micro-presence on foreground/mid planes with silky background texture falloff), subtle **`Lens Edge Softness & CA`**, natural $\cos^4$ **`Optical Lens Vignette`**, photochemical **`Film Dye Density`**, and fine `0.85` grain clumps.
+- **`35mm Kodak Motion Picture`** & **`16mm Indie Celluloid`**: Layer multi-scale dye-cloud **`Organic Celluloid Grain`** (`Grain Clump Size`, `Grain Dye Chroma`), **`Analog Print Toe Lift`**, deterministic **`Analog Gate Weave`**, **`Shutter / Lamp Flicker`**, and optional **`Archival Dust & Fibers`**.
+
+---
+
+### Recipe E — Reference Color Match & `.cube` LUT Export (`Kinema Palette`)
+1. Drop **`Kinema Palette`** onto your clip and click **`Browse Reference Image…`** to select any `PNG`/`JPG`/`BMP`/`TGA`/`HDR` movie still or photo (or wire a second clip into the optional **`Reference`** input in Lightworks' FX routing graph).
+2. Choose a **Transfer Engine**:
+   - **`Optimal Transport 3D LUT (IDT)`** *(default)* — captures full nonlinear tone curves, film contrast, and split-toning.
+   - **`Linear Optimal Transport (MKL)`** — ultra-clean 3×3 Oklab covariance transfer for subtle, naturalistic shot matching.
+   - **`Split-Tone Palette Zones`** — maps shadow/midtone/highlight palette mood cleanly across 5 tonal zones.
+3. Keep **`Lock Source Stats (Flicker-Free Video)`** enabled so camera motion never causes color flicker; scrub to a representative hero frame and click **`Resample Current Frame`** if the shot opens on a fade/black frame.
+4. Balance **`Tone & Contrast Match`** and **`Color & Palette Match`** independently, and raise **`Protect People Skin (AI EoMT-S)`** if a heavily stylized still shifts actors' skin tones.
+5. Click **`Export .cube 3D LUT…`** anytime to save the matched grade as a standalone `.cube` file for Lightworks' built-in 3D LUT effect.
+
+---
+
 ## 3. Performance & Smooth Editing Workflow
 
 AI depth and segmentation models are computationally heavy, so combining a few settings makes editing dramatically smoother:

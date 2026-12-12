@@ -18,12 +18,14 @@ find_package(ZLIB REQUIRED)
 find_package(Threads REQUIRED)
 
 set(OFX_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/openfx/include")
+set(STB_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb")
 
 set(KINEMA_CORE_SOURCES
     src/KinemaCore.cpp
     src/KinemaMatte.cpp
     src/KinemaOptics.cpp
     src/KinemaGrading.cpp
+    src/KinemaPalette.cpp
 )
 
 add_library(Kinema MODULE
@@ -33,11 +35,13 @@ add_library(Kinema MODULE
     src/PluginSubjectAccent.cpp
     src/PluginRelight3D.cpp
     src/PluginCinematicHaze.cpp
+    src/PluginPalette.cpp
     src/KinemaEntry.cpp
 )
 
 target_include_directories(Kinema PRIVATE
     "${OFX_INCLUDE_DIR}"
+    "${STB_INCLUDE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     ${OpenCV_INCLUDE_DIRS}
 )
@@ -86,6 +90,7 @@ if(BUILD_TESTS)
     )
     target_include_directories(test_kinema PRIVATE
         "${OFX_INCLUDE_DIR}"
+        "${STB_INCLUDE_DIR}"
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
         ${OpenCV_INCLUDE_DIRS}
     )
