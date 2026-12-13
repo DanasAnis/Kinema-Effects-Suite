@@ -80,18 +80,53 @@ Sharp binary cutouts on video can reveal slight outline seams on hair or fast mo
 
 ---
 
-## 3. Performance & Smooth Editing Workflow
+### Recipe F — Cinema & Print Skin Tone Perfector (`Kinema Palette`)
+Built directly into **`Kinema Palette`**, the Skin Tone Perfector works **completely standalone** (no Reference Image required!) or combined with a reference look — and bakes cleanly into exported `.cube` LUTs:
+1. Drop **`Kinema Palette`** onto your clip and switch **`View Mode`** → **`Skin Mask Preview`** briefly to verify only skin tones are targeted.
+2. Raise **`Skin: Tone Correct (I-Line)`** (`0.35–0.75`) to pull yellow, greenish, or magenta camera skin casts smoothly onto the ideal cinema/print skin hue locus without touching skies, foliage, or neutral backgrounds.
+3. Fine-tune **`Skin: Golden ↔ Rosy Peach`** (`+0.15 to +0.35` fixes yellow-tinted digital cameras toward healthy filmic peach; negative shifts toward sunlit bronze), **`Skin: Richness / Fullness`**, **`Skin: De-Blotch Uniformity`**, and **`Skin: Face Light Lift`**.
+4. Optional: enable **`Skin: Restrict to AI People Mask`** if warm wood furniture or yellow walls share the exact hue of skin in your shot.
 
-AI depth and segmentation models are computationally heavy, so combining a few settings makes editing dramatically smoother:
+---
 
-1. **While Rough-Editing / Dialing In Looks:**
+### Recipe G — Log-Safe Pre-LUT Pop, Wetness & Grit (`Kinema Color Punch`)
+Place **`Kinema Color Punch`** **before** your camera or creative LUT to add rich, tactile color density without breaking Log highlight headroom:
+```text
+Source Log Clip
+  → Kinema Color Checker (optional camera match in "Keep Source Log")
+  → Kinema Color Punch   (Input Signal = "Log / Flat (Pre-LUT Safe)")
+  → Lightworks 3D LUT / Colour Correction
+```
+- Pick a one-click **`Look Preset`** (`Sweet & Lush Pop`, `Wet & Glossy Cinema`, `Gritty & Wet (Tactile Noir)`, or `Pre-LUT Log Density Boost`) or dial in **`Color Punch (Vibrance)`**, **`Subtractive Density`** (photochemical dye depth instead of neon digital saturation), **`Wetness / Gloss Sheen`**, **`Grit / Tactile Micro-Contrast`**, and **`Moody Slate ↔ Sweet Glow`**.
+- **`Protect Skin Tones`** and **`Log / Highlight Rolloff Guard`** keep faces natural and highlights strictly legal for downstream LUTs.
+
+---
+
+### Recipe H — 24-Patch ColorChecker Camera Matching (`Kinema Color Checker`)
+Designed for standard 24-patch **ColorChecker Classic** (`4×6` grid: Dark Skin top-left → Black bottom-right) across **Log, RAW/Linear, Rec.709, Rec.2020, and HLG**:
+1. Park the playhead on the frame where your talent/AC holds the ColorChecker card.
+2. Set **`Source Camera Space`** (`Rec.709`, `Rec.2020`, `HLG`, `Linear / RAW`, `Sony S-Log3`, `Canon C-Log2`, `Panasonic V-Log`, `Fujifilm F-Log2`, or **`Universal Log / Flat (Auto-Fit)`** if your camera's Log profile isn't listed) and **`Target Output Space`** (choose **`Keep Source Log (Pre-LUT Match)`** to match multi-cam Log clips before grading!).
+3. Click **`1. Auto-Detect ColorChecker`** (or drag the 4 on-screen **Corner TL / TR / BR / BL** pins onto the chart's outer corners; adjust **`Chart Orientation`** if held sideways or upside down).
+4. Click **`2. Sample & Calibrate Chart`**. Inspect the split measured/reference swatches and ΔE readout in **Calibration Status**, then uncheck **`Show 24-Patch Grid Overlay`**.
+5. Switching **`Target Output Space`**, **`Color Solver`** (`3×3 Cinema Matrix` vs `3×6 Root-Polynomial`), or **`Matrix Smoothness`** re-solves immediately on your sampled chart without scrubbing back. Click **`Export .cube 3D LUT (33×33×33)…`** to reuse the camera calibration across other clips or apps.
+
+---
+
+## 3. Performance & Real-Time Editing Workflow (Bake AI Mask / 3D Depth)
+
+AI depth and segmentation models are computationally heavy during live playback — **baking** solves that cleanly:
+
+1. **Bake AI Mask / 3D Depth (`Turn AI Off`) — Fastest Real-Time Playback:**
+   - Dial in your model choice, resolution, and frame stride on a hero frame first.
+   - Click **`Bake AI Mask / 3D Depth (Turn AI Off)…`** (available on all 5 AI plugins) and pick a dedicated folder for that clip.
+   - Kinema precomputes every frame (with a native progress bar, ETA, and Cancel button) into compact 16-bit lossless `.kbm` files, then **unloads the AI model completely**. Playback reads directly from the baked folder at **~0.2 ms/frame** with full-resolution Guided Edge Snapping still live!
+   - Need to change the AI model or re-run on new footage? Click **`Clear Baked Mask (Re-Enable AI)`** to remove the baked sequence and turn live AI back on immediately.
+2. **While Rough-Editing / Before Baking:**
    - Set **`Depth Resolution`** → **`Fast (364px)`** (guided edge snapping still locks depth boundaries to full 1080p/4K edges!).
-   - Set **`AI Frame Stride`** → **`Every 2nd Frame`** (2× faster) or **`Every 3rd Frame`** (3× faster).
+   - Set **`AI Frame Stride`** → **`Every 2nd Frame`** (2× faster) or **`Every 3rd Frame`** (3× faster) — baked sequences also interpolate skipped stride frames automatically!
    - Enable **`Persistent Disk Cache (~/.cache/kinema)`** so cached frames load in **< 1 ms** even after closing and reopening Lightworks.
-2. **Smooth Timeline Playback in Lightworks:**
-   - Play/scrub through a clip once to warm the cache, OR use Lightworks' **Timeline Render** (right-click the VFX segment → **Render**) on finished hero shots so timeline playback runs at locked real-time framerate.
 3. **Before Final Export:**
-   - Switch **`Depth Resolution`** back to **`Balanced (504px)`** (or **`High (644px)`**) and **`AI Frame Stride`** to **`Every Frame`** for maximum final quality.
+   - Bake (or render) at **`Balanced (504px)`** or **`High (644px)`** with **`AI Frame Stride`** set to **`Every Frame`** for maximum final quality.
 4. **Optional NVIDIA CUDA Speedup:**
    - Kinema ships ready for **WebGPU (Vulkan)** across NVIDIA, AMD, and Intel GPUs. If you have an NVIDIA GPU with CUDA + cuDNN 9 and drop CUDA-enabled `libonnxruntime.so` + `libonnxruntime_providers_cuda.so` into `Kinema.ofx.bundle/Contents/Linux-x86-64/`, `Compute Backend = Auto` will automatically pick **CUDA**.
 

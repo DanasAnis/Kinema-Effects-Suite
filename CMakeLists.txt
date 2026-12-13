@@ -26,6 +26,8 @@ set(KINEMA_CORE_SOURCES
     src/KinemaOptics.cpp
     src/KinemaGrading.cpp
     src/KinemaPalette.cpp
+    src/KinemaColorPunch.cpp
+    src/KinemaColorChecker.cpp
 )
 
 add_library(Kinema MODULE
@@ -36,6 +38,8 @@ add_library(Kinema MODULE
     src/PluginRelight3D.cpp
     src/PluginCinematicHaze.cpp
     src/PluginPalette.cpp
+    src/PluginColorPunch.cpp
+    src/PluginColorChecker.cpp
     src/KinemaEntry.cpp
 )
 

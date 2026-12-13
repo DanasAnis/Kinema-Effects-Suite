@@ -35,6 +35,12 @@ constexpr const char* kGamutGuard     = "gamutGuard";
 constexpr const char* kLockSource     = "lockSourceFrame";
 constexpr const char* kResampleBtn    = "resampleBtn";
 constexpr const char* kProtectPeople  = "protectPeople";
+constexpr const char* kSkinCorrect    = "skinToneCorrect";
+constexpr const char* kSkinWarmRosy   = "skinWarmthRosy";
+constexpr const char* kSkinRichness   = "skinRichness";
+constexpr const char* kSkinUniformity = "skinUniformity";
+constexpr const char* kSkinLumaLift   = "skinLumaLift";
+constexpr const char* kSkinAiOnly     = "skinAiPeopleOnly";
 constexpr const char* kMasterMix      = "masterMix";
 constexpr const char* kViewMode       = "viewMode";
 constexpr const char* kExportLutBtn   = "exportCubeLutBtn";
@@ -173,6 +179,26 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff, OfxPropertySetHandle inA
 
     gSuites.defineDouble(pSet, kProtectPeople, "Protect People Skin (AI EoMT-S)",
                          "Uses Kinema AI People mask when > 0 to keep skin tones natural while grading the scene", 0.0, 0.0, 1.0, 0.0, 1.0, true);
+
+    // Cinema & Print Skin Tone Perfector (works standalone OR combined with Reference Palette Match!)
+    gSuites.defineDouble(pSet, kSkinCorrect, "Skin: Tone Correct (I-Line)",
+                         "Pulls yellow, green, or magenta camera skin casts smoothly onto the ideal cinema/print Skin Line (works with or without a Reference Image)",
+                         0.0, 0.0, 1.0, 0.0, 1.0, true);
+    gSuites.defineDouble(pSet, kSkinWarmRosy, "Skin: Golden <-> Rosy Peach",
+                         "Negative = sunlit golden bronze; Positive = healthy Kodak Portra rosy peach (great for fixing yellow-tinted cameras)",
+                         0.0, -1.0, 1.0, -1.0, 1.0, true);
+    gSuites.defineDouble(pSet, kSkinRichness, "Skin: Richness / Fullness",
+                         "Adjusts skin color depth with subtractive film density (avoids digital neon)",
+                         0.0, -1.0, 1.0, -1.0, 1.0, true);
+    gSuites.defineDouble(pSet, kSkinUniformity, "Skin: De-Blotch Uniformity",
+                         "Gently unifies patchy red/yellow skin tones for clean portrait & cinema print consistency",
+                         0.0, 0.0, 1.0, 0.0, 1.0, true);
+    gSuites.defineDouble(pSet, kSkinLumaLift, "Skin: Face Light Lift",
+                         "Subtle print-style face luminance dodge/burn with soft highlight protection",
+                         0.0, -0.5, 0.5, -0.4, 0.4, true);
+    gSuites.defineBool(pSet, kSkinAiOnly, "Skin: Restrict to AI People Mask",
+                       "Optionally gate Skin Tone Perfector with AI People mask so yellow walls/wood stay untouched", 0);
+
     gSuites.defineDouble(pSet, kMasterMix, "Master Mix", "Blend original footage vs matched look", 1.0, 0.0, 1.0, 0.0, 1.0, true);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kViewMode, &p);
@@ -181,6 +207,7 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff, OfxPropertySetHandle inA
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Split Before / After");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Result + Reference PiP");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "Result + Palette Swatches");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 4, "Skin Mask Preview");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypePushButton, kExportLutBtn, &p);
@@ -308,9 +335,14 @@ OfxStatus onInstanceChanged(OfxImageEffectHandle inst, OfxPropertySetHandle inAr
             true);
         if (!outPath.empty()) {
             PaletteParams pp;
-            pp.lumaStrength   = static_cast<float>(gSuites.getDouble(pSet, kLumaStrength, time, 0.75));
-            pp.chromaStrength = static_cast<float>(gSuites.getDouble(pSet, kChromaStrength, time, 0.85));
-            pp.masterMix      = static_cast<float>(gSuites.getDouble(pSet, kMasterMix, time, 1.0));
+            pp.lumaStrength      = static_cast<float>(gSuites.getDouble(pSet, kLumaStrength, time, 0.75));
+            pp.chromaStrength    = static_cast<float>(gSuites.getDouble(pSet, kChromaStrength, time, 0.85));
+            pp.masterMix         = static_cast<float>(gSuites.getDouble(pSet, kMasterMix, time, 1.0));
+            pp.skin.toneCorrect  = static_cast<float>(gSuites.getDouble(pSet, kSkinCorrect, time, 0.0));
+            pp.skin.warmthRosy   = static_cast<float>(gSuites.getDouble(pSet, kSkinWarmRosy, time, 0.0));
+            pp.skin.richness     = static_cast<float>(gSuites.getDouble(pSet, kSkinRichness, time, 0.0));
+            pp.skin.uniformity   = static_cast<float>(gSuites.getDouble(pSet, kSkinUniformity, time, 0.0));
+            pp.skin.lumaLift     = static_cast<float>(gSuites.getDouble(pSet, kSkinLumaLift, time, 0.0));
             std::string err;
             if (exportCubeLut(outPath, lutCopy, pp, "Kinema Palette", &err)) {
                 gSuites.setString(pSet, kStatus, "Exported LUT: " + fs::path(outPath).filename().string());
@@ -428,66 +460,83 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
         }
     }
 
-    if (refRgb32f.empty()) {
+    const int viewMode = std::clamp(gSuites.getInt(pSet, kViewMode, time, 0), 0, 4);
+
+    // Read Skin Tone Perfector & Palette params early so Skin Tone Perfector works even WITHOUT a Reference Image!
+    const int methodIdx   = std::clamp(gSuites.getInt(pSet, kMethod, time, 0), 0, 2);
+    const float guard     = static_cast<float>(gSuites.getDouble(pSet, kGamutGuard, time, 0.50));
+    PaletteParams pp;
+    pp.method            = static_cast<PaletteMethod>(methodIdx);
+    pp.lumaStrength      = static_cast<float>(gSuites.getDouble(pSet, kLumaStrength, time, 0.75));
+    pp.chromaStrength    = static_cast<float>(gSuites.getDouble(pSet, kChromaStrength, time, 0.85));
+    pp.gamutGuard        = guard;
+    pp.protectPeople     = static_cast<float>(gSuites.getDouble(pSet, kProtectPeople, time, 0.0));
+    pp.masterMix         = static_cast<float>(gSuites.getDouble(pSet, kMasterMix, time, 1.0));
+    pp.skin.toneCorrect  = static_cast<float>(gSuites.getDouble(pSet, kSkinCorrect, time, 0.0));
+    pp.skin.warmthRosy   = static_cast<float>(gSuites.getDouble(pSet, kSkinWarmRosy, time, 0.0));
+    pp.skin.richness     = static_cast<float>(gSuites.getDouble(pSet, kSkinRichness, time, 0.0));
+    pp.skin.uniformity   = static_cast<float>(gSuites.getDouble(pSet, kSkinUniformity, time, 0.0));
+    pp.skin.lumaLift     = static_cast<float>(gSuites.getDouble(pSet, kSkinLumaLift, time, 0.0));
+    pp.skin.aiPeopleOnly = (gSuites.getInt(pSet, kSkinAiOnly, time, 0) != 0);
+
+    if (refRgb32f.empty() && !pp.skin.isActive() && viewMode != 4) {
         copyOfxPassThrough(static_cast<const uint8_t*>(srcPtr), srcRB, static_cast<uint8_t*>(dstPtr), dstRB, pd, w, h);
         gSuites.effect->clipReleaseImage(srcImg);
         gSuites.effect->clipReleaseImage(dstImg);
         return kOfxStatOK;
     }
 
-    // 2. Solve or fetch cached 17^3 3D LUT (with temporal source-frame lock to avoid video flicker)
-    const int methodIdx   = std::clamp(gSuites.getInt(pSet, kMethod, time, 0), 0, 2);
-    const float guard     = static_cast<float>(gSuites.getDouble(pSet, kGamutGuard, time, 0.50));
-    const int guardQ      = static_cast<int>(std::lround(guard * 100.0f));
-    const bool lockSrc    = (gSuites.getInt(pSet, kLockSource, time, 1) != 0);
-    const uint64_t refH   = hashSmallRgb(refRgb32f);
-
+    // 2. Solve or fetch cached 17^3 3D LUT (or identity LUT when running Skin Tone Perfector standalone!)
     Lut3D lut;
-    if (data) {
-        std::lock_guard<std::mutex> lk(data->mtx);
-        cv::Mat sampleSrc;
-        uint64_t srcH = 0;
-        if (lockSrc) {
-            if (!data->hasLockedSrc) {
-                cv::resize(rgb32f, data->lockedSrcThumb, cv::Size(64, 64), 0.0, 0.0, cv::INTER_AREA);
-                data->lockedSrcHash = hashSmallRgb(data->lockedSrcThumb);
-                data->hasLockedSrc = true;
-            }
-            sampleSrc = data->lockedSrcThumb;
-            srcH = data->lockedSrcHash;
-        } else {
-            cv::resize(rgb32f, sampleSrc, cv::Size(64, 64), 0.0, 0.0, cv::INTER_AREA);
-            srcH = hashSmallRgb(sampleSrc);
+    if (refRgb32f.empty()) {
+        lut = buildIdentityLut(17);
+        if (data) {
+            std::lock_guard<std::mutex> lk(data->mtx);
+            data->cachedLut = lut;
         }
-
-        if (!data->cachedLut.valid() ||
-            data->lutKeySrcHash != srcH ||
-            data->lutKeyRefHash != refH ||
-            data->lutKeyMethod != methodIdx ||
-            data->lutKeyGuardQ != guardQ) {
-            data->cachedLut = solvePaletteLut(sampleSrc, refRgb32f,
-                                              static_cast<PaletteMethod>(methodIdx), guard, 17);
-            data->lutKeySrcHash = srcH;
-            data->lutKeyRefHash = refH;
-            data->lutKeyMethod  = methodIdx;
-            data->lutKeyGuardQ  = guardQ;
-        }
-        lut = data->cachedLut;
     } else {
-        lut = solvePaletteLut(rgb32f, refRgb32f, static_cast<PaletteMethod>(methodIdx), guard, 17);
+        const int guardQ      = static_cast<int>(std::lround(guard * 100.0f));
+        const bool lockSrc    = (gSuites.getInt(pSet, kLockSource, time, 1) != 0);
+        const uint64_t refH   = hashSmallRgb(refRgb32f);
+
+        if (data) {
+            std::lock_guard<std::mutex> lk(data->mtx);
+            cv::Mat sampleSrc;
+            uint64_t srcH = 0;
+            if (lockSrc) {
+                if (!data->hasLockedSrc) {
+                    cv::resize(rgb32f, data->lockedSrcThumb, cv::Size(64, 64), 0.0, 0.0, cv::INTER_AREA);
+                    data->lockedSrcHash = hashSmallRgb(data->lockedSrcThumb);
+                    data->hasLockedSrc = true;
+                }
+                sampleSrc = data->lockedSrcThumb;
+                srcH = data->lockedSrcHash;
+            } else {
+                cv::resize(rgb32f, sampleSrc, cv::Size(64, 64), 0.0, 0.0, cv::INTER_AREA);
+                srcH = hashSmallRgb(sampleSrc);
+            }
+
+            if (!data->cachedLut.valid() ||
+                data->lutKeySrcHash != srcH ||
+                data->lutKeyRefHash != refH ||
+                data->lutKeyMethod != methodIdx ||
+                data->lutKeyGuardQ != guardQ) {
+                data->cachedLut = solvePaletteLut(sampleSrc, refRgb32f,
+                                                  static_cast<PaletteMethod>(methodIdx), guard, 17);
+                data->lutKeySrcHash = srcH;
+                data->lutKeyRefHash = refH;
+                data->lutKeyMethod  = methodIdx;
+                data->lutKeyGuardQ  = guardQ;
+            }
+            lut = data->cachedLut;
+        } else {
+            lut = solvePaletteLut(rgb32f, refRgb32f, static_cast<PaletteMethod>(methodIdx), guard, 17);
+        }
     }
 
-    // 3. Optional AI People Skin Protection (zero AI cost when slider == 0)
-    PaletteParams pp;
-    pp.method         = static_cast<PaletteMethod>(methodIdx);
-    pp.lumaStrength   = static_cast<float>(gSuites.getDouble(pSet, kLumaStrength, time, 0.75));
-    pp.chromaStrength = static_cast<float>(gSuites.getDouble(pSet, kChromaStrength, time, 0.85));
-    pp.gamutGuard     = guard;
-    pp.protectPeople  = static_cast<float>(gSuites.getDouble(pSet, kProtectPeople, time, 0.0));
-    pp.masterMix      = static_cast<float>(gSuites.getDouble(pSet, kMasterMix, time, 1.0));
-
+    // 3. Optional AI People Mask (zero AI cost unless Protect People > 0 or Skin AI People Only enabled!)
     cv::Mat peopleMatte;
-    if (pp.protectPeople > 0.001f) {
+    if (pp.protectPeople > 0.001f || (pp.skin.aiPeopleOnly && (pp.skin.isActive() || viewMode == 4))) {
         InferenceRequest req;
         req.kind = ModelKind::Panoptic;
         req.panopticTarget = PanopticTarget::People;
@@ -504,9 +553,10 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
         }
     }
 
-    cv::Mat outRgb = applyPaletteLut(rgb32f, lut, pp, peopleMatte);
+    cv::Mat outRgb = (viewMode == 4)
+        ? renderSkinMaskPreview(rgb32f, pp.skin, peopleMatte)
+        : applyPaletteLut(rgb32f, lut, pp, peopleMatte);
 
-    const int viewMode = std::clamp(gSuites.getInt(pSet, kViewMode, time, 0), 0, 3);
     if (viewMode == 1) {
         const int midX = w / 2;
         for (int y = 0; y < h; ++y) {
@@ -515,9 +565,9 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
             for (int x = 0; x < midX; ++x) o[x] = s[x];
             if (midX < w) o[midX] = cv::Vec3f(0.95f, 0.95f, 0.95f);
         }
-    } else if (viewMode == 2) {
+    } else if (viewMode == 2 && !refRgb32f.empty()) {
         drawReferencePiP(outRgb, refRgb32f);
-    } else if (viewMode == 3) {
+    } else if (viewMode == 3 && !lut.refSwatches.empty()) {
         drawPaletteSwatches(outRgb, lut.refSwatches);
     }
 

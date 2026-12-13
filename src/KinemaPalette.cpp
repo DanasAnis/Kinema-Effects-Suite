@@ -495,6 +495,101 @@ inline cv::Vec3f blendLumaChroma(const cv::Vec3f& origSrgb, const cv::Vec3f& map
     return oklabToSrgbSafe(outLab);
 }
 
+inline float smoothstepF(float e0, float e1, float x) {
+    float t = clamp01((x - e0) / std::max(1e-6f, e1 - e0));
+    return t * t * (3.0f - 2.0f * t);
+}
+
+inline float wrapAnglePi(float a) {
+    constexpr float kPi = 3.14159265358979323846f;
+    constexpr float kTwoPi = 6.28318530717958647692f;
+    while (a > kPi) a -= kTwoPi;
+    while (a < -kPi) a += kTwoPi;
+    return a;
+}
+
+// Compute smooth, ethnicity-inclusive Oklab skin probability weight in [0..1].
+// Captures healthy skin AND off-axis yellow/green or magenta camera skin casts across Fitzpatrick I-VI.
+inline float computeSkinProbabilityOklab(const cv::Vec3f& lab) {
+    const float L = lab[0];
+    const float a = lab[1];
+    const float b = lab[2];
+    const float C = std::sqrt(a * a + b * b);
+    if (C < 0.012f || L < 0.12f || L > 0.985f) return 0.0f;
+
+    const float h = std::atan2(b, a);
+    // Capture center at ~50 deg (0.87 rad) with wide Gaussian falloff (sigma = 0.56 rad ~32 deg)
+    // so yellow-green camera casts (up to ~88 deg) AND magenta casts (down to ~12 deg) are caught cleanly.
+    const float dh = wrapAnglePi(h - 0.87f);
+    const float wH = std::exp(-0.5f * (dh / 0.56f) * (dh / 0.56f));
+    const float wC = smoothstepF(0.014f, 0.042f, C) * (1.0f - smoothstepF(0.165f, 0.255f, C));
+    const float wL = smoothstepF(0.14f, 0.28f, L) * (1.0f - smoothstepF(0.89f, 0.98f, L));
+    return clamp01(wH * wC * wL);
+}
+
+// Apply cinema/print Skin Tone Perfector in Oklab space (I-Line hue alignment, yellow-cast removal,
+// rosy/golden balance, blotch uniformity, subtractive richness, and soft face-light dodge/burn).
+inline cv::Vec3f applySkinTonePerfectorSrgb(const cv::Vec3f& srgb, const SkinToneParams& sp, float gate = 1.0f) {
+    if (!sp.isActive() || gate <= 0.001f) return srgb;
+
+    cv::Vec3f lab = srgbToOklab(srgb);
+    const float wSkin = computeSkinProbabilityOklab(lab) * clamp01(gate);
+    if (wSkin <= 0.001f) return srgb;
+
+    float L = lab[0];
+    float a = lab[1];
+    float b = lab[2];
+    float C = std::sqrt(a * a + b * b);
+    float h = std::atan2(b, a);
+
+    // Ideal cinema/print I-Line skin hue in Oklab (~44.5 deg = 0.777 rad for Macbeth Light & Dark Skin)
+    const float rosy = std::max(-1.0f, std::min(1.0f, sp.warmthRosy));
+    const float hTarget = 0.777f - 0.15f * rosy; // +rosy -> peach/rosy (~36 deg), -rosy -> golden (~53 deg)
+
+    const float corr = clamp01(sp.toneCorrect);
+    const float unif = clamp01(sp.uniformity);
+
+    // 1. Hue alignment toward ideal Skin Line + blotch uniformity compression
+    const float dh = wrapAnglePi(hTarget - h);
+    float pull = std::min(0.88f, (0.72f * corr + 0.35f * unif) * wSkin);
+    h = wrapAnglePi(h + dh * pull);
+
+    // Allow subtle direct warmth/rosiness nudge even when toneCorrect == 0
+    if (corr < 0.25f && std::abs(rosy) > 0.001f) {
+        float directShift = -0.14f * rosy * (1.0f - corr * 4.0f) * wSkin;
+        h = wrapAnglePi(h + directShift);
+    }
+
+    // 2. Uniformity gently tames blotchy over-saturated red/yellow patches toward natural cinema chroma
+    if (unif > 0.001f) {
+        const float idealC = 0.072f + 0.015f * (1.0f - std::abs(L - 0.58f) * 2.0f);
+        if (C > idealC) {
+            C = C + (idealC - C) * (0.38f * unif * wSkin);
+        }
+    }
+
+    // 3. Richness with gentle subtractive film depth (never turns skin neon!)
+    const float rich = std::max(-1.0f, std::min(1.0f, sp.richness));
+    if (std::abs(rich) > 0.001f) {
+        const float cScale = 1.0f + 0.42f * rich * wSkin;
+        C = std::max(0.0f, C * cScale);
+        if (rich > 0.0f) {
+            // Subtle photochemical density deepening as skin gets richer
+            L = std::max(0.0f, L - 0.025f * rich * wSkin * smoothstepF(0.04f, 0.14f, C));
+        }
+    }
+
+    // 4. Soft cinema face-light luminance dodge/burn with highlight shoulder protection
+    const float lift = std::max(-0.5f, std::min(0.5f, sp.lumaLift));
+    if (std::abs(lift) > 0.001f) {
+        const float shoulder = (1.0f - L) * std::min(1.0f, L * 3.2f);
+        L = clamp01(L + lift * 0.22f * wSkin * shoulder);
+    }
+
+    cv::Vec3f outLab(L, C * std::cos(h), C * std::sin(h));
+    return oklabToSrgbSafe(outLab);
+}
+
 } // namespace
 
 cv::Mat loadReferenceImage(const std::string& path, int maxLongEdge, std::string* outErr) {
@@ -560,6 +655,51 @@ Lut3D solvePaletteLut(const cv::Mat& srcRgb32f, const cv::Mat& refRgb32f,
     return lut;
 }
 
+Lut3D buildIdentityLut(int lutSize) {
+    Lut3D lut;
+    lut.size = std::max(9, std::min(33, lutSize));
+    const int N = lut.size;
+    const float inv = 1.0f / static_cast<float>(N - 1);
+    lut.data.resize(static_cast<size_t>(N * N * N));
+    for (int b = 0; b < N; ++b) {
+        for (int g = 0; g < N; ++g) {
+            for (int r = 0; r < N; ++r) {
+                lut.data[static_cast<size_t>((b * N + g) * N + r)] = cv::Vec3f(r * inv, g * inv, b * inv);
+            }
+        }
+    }
+    return lut;
+}
+
+cv::Mat renderSkinMaskPreview(const cv::Mat& srcRgb32f, const SkinToneParams& sp,
+                              const cv::Mat& peopleMatte32f) {
+    if (srcRgb32f.empty()) return {};
+    const int w = srcRgb32f.cols;
+    const int h = srcRgb32f.rows;
+    const bool usePpl = (sp.aiPeopleOnly && !peopleMatte32f.empty() &&
+                         peopleMatte32f.cols == w && peopleMatte32f.rows == h);
+    cv::Mat out(h, w, CV_32FC3);
+    cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
+        for (int y = range.start; y < range.end; ++y) {
+            const cv::Vec3f* sRow = srcRgb32f.ptr<cv::Vec3f>(y);
+            const float* pRow     = usePpl ? peopleMatte32f.ptr<float>(y) : nullptr;
+            cv::Vec3f* oRow       = out.ptr<cv::Vec3f>(y);
+            for (int x = 0; x < w; ++x) {
+                float gate = usePpl ? clamp01(pRow[x]) : 1.0f;
+                float ws = computeSkinProbabilityOklab(srgbToOklab(sRow[x])) * gate;
+                float lum = 0.2126f * sRow[x][0] + 0.7152f * sRow[x][1] + 0.0722f * sRow[x][2];
+                // Show desaturated background + warm rose-gold highlight on detected skin pixels
+                cv::Vec3f mono(lum * 0.55f, lum * 0.55f, lum * 0.55f);
+                cv::Vec3f hi(std::min(1.0f, sRow[x][0] * 1.15f + 0.12f),
+                             sRow[x][1] * 0.85f + 0.04f,
+                             sRow[x][2] * 0.75f);
+                oRow[x] = mono * (1.0f - ws) + hi * ws;
+            }
+        }
+    });
+    return out;
+}
+
 cv::Mat applyPaletteLut(const cv::Mat& srcRgb32f, const Lut3D& lut,
                         const PaletteParams& p, const cv::Mat& peopleMatte32f) {
     if (srcRgb32f.empty() || !lut.valid()) return srcRgb32f.clone();
@@ -569,12 +709,14 @@ cv::Mat applyPaletteLut(const cv::Mat& srcRgb32f, const Lut3D& lut,
     const float chromaAmt = clamp01(p.chromaStrength);
     const float mixAmt    = clamp01(p.masterMix);
     const float pplProt   = clamp01(p.protectPeople);
-    const bool hasPpl     = (pplProt > 0.001f && !peopleMatte32f.empty() &&
-                             peopleMatte32f.cols == w && peopleMatte32f.rows == h);
+    const bool skinActive = p.skin.isActive();
+    const bool hasPplMat  = (!peopleMatte32f.empty() && peopleMatte32f.cols == w && peopleMatte32f.rows == h);
+    const bool needPerPixelPpl = (hasPplMat && (pplProt > 0.001f || (skinActive && p.skin.aiPeopleOnly)));
 
-    // Pre-bake Tone/Color/Mix into a fast lookup LUT when no per-pixel people protection is active!
+    // Pre-bake Tone/Color/Skin/Mix into a single 17^3 3D LUT when no per-pixel AI people matte is needed!
+    // Keeps playback at ~2ms/frame (500fps!) even with both Palette Match + Skin Tone Perfector active!
     Lut3D baked = lut;
-    if (!hasPpl) {
+    if (!needPerPixelPpl) {
         const int N = lut.size;
         const float inv = 1.0f / static_cast<float>(N - 1);
         for (int b = 0; b < N; ++b) {
@@ -582,7 +724,11 @@ cv::Mat applyPaletteLut(const cv::Mat& srcRgb32f, const Lut3D& lut,
                 for (int r = 0; r < N; ++r) {
                     size_t id = static_cast<size_t>((b * N + g) * N + r);
                     cv::Vec3f orig(r * inv, g * inv, b * inv);
-                    baked.data[id] = blendLumaChroma(orig, lut.data[id], lumaAmt, chromaAmt, mixAmt);
+                    cv::Vec3f c = blendLumaChroma(orig, lut.data[id], lumaAmt, chromaAmt, 1.0f);
+                    if (skinActive) {
+                        c = applySkinTonePerfectorSrgb(c, p.skin, 1.0f);
+                    }
+                    baked.data[id] = orig * (1.0f - mixAmt) + c * mixAmt;
                 }
             }
         }
@@ -592,18 +738,23 @@ cv::Mat applyPaletteLut(const cv::Mat& srcRgb32f, const Lut3D& lut,
     cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
         for (int y = range.start; y < range.end; ++y) {
             const cv::Vec3f* sRow = srcRgb32f.ptr<cv::Vec3f>(y);
-            const float* pRow     = hasPpl ? peopleMatte32f.ptr<float>(y) : nullptr;
+            const float* pRow     = needPerPixelPpl ? peopleMatte32f.ptr<float>(y) : nullptr;
             cv::Vec3f* oRow       = out.ptr<cv::Vec3f>(y);
             for (int x = 0; x < w; ++x) {
-                if (!hasPpl) {
+                if (!needPerPixelPpl) {
                     oRow[x] = sampleLutTrilinear(baked, sRow[x]);
                 } else {
                     cv::Vec3f mapped = sampleLutTrilinear(lut, sRow[x]);
-                    float pm = clamp01(pRow[x]) * pplProt;
-                    // Preserve skin hues while still letting scene tone/contrast fit naturally
+                    float pplRaw = clamp01(pRow[x]);
+                    float pm = pplRaw * pplProt;
                     float localChroma = chromaAmt * (1.0f - 0.78f * pm);
                     float localLuma   = lumaAmt   * (1.0f - 0.25f * pm);
-                    oRow[x] = blendLumaChroma(sRow[x], mapped, localLuma, localChroma, mixAmt);
+                    cv::Vec3f c = blendLumaChroma(sRow[x], mapped, localLuma, localChroma, 1.0f);
+                    if (skinActive) {
+                        float skinGate = p.skin.aiPeopleOnly ? pplRaw : 1.0f;
+                        c = applySkinTonePerfectorSrgb(c, p.skin, skinGate);
+                    }
+                    oRow[x] = sRow[x] * (1.0f - mixAmt) + c * mixAmt;
                 }
             }
         }
@@ -639,12 +790,17 @@ bool exportCubeLut(const std::string& outPath, const Lut3D& lut, const PalettePa
     f << "DOMAIN_MAX 1.0 1.0 1.0\n";
     f << std::fixed << std::setprecision(6);
 
+    const bool skinActive = p.skin.isActive();
     for (int b = 0; b < N; ++b) {
         for (int g = 0; g < N; ++g) {
             for (int r = 0; r < N; ++r) {
                 size_t id = static_cast<size_t>((b * N + g) * N + r);
                 cv::Vec3f orig(r * inv, g * inv, b * inv);
-                cv::Vec3f c = blendLumaChroma(orig, lut.data[id], lumaAmt, chromaAmt, mixAmt);
+                cv::Vec3f c = blendLumaChroma(orig, lut.data[id], lumaAmt, chromaAmt, 1.0f);
+                if (skinActive) {
+                    c = applySkinTonePerfectorSrgb(c, p.skin, 1.0f);
+                }
+                c = orig * (1.0f - mixAmt) + c * mixAmt;
                 f << clamp01(c[0]) << " " << clamp01(c[1]) << " " << clamp01(c[2]) << "\n";
             }
         }

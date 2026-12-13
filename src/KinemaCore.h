@@ -46,6 +46,7 @@ struct InferenceRequest {
     int frameIndex = 0;
     int frameStride = 1;     // 1 = every frame, 2 = every 2nd frame, 3 = every 3rd frame
     bool useDiskCache = false;
+    std::string bakedDir;    // Non-empty => load baked 16-bit matte sequence & bypass AI model completely!
 };
 
 struct InferenceOutput {
@@ -66,6 +67,22 @@ public:
 
     // Default user models directory (auto-detects ~/.local/share/kinema/models, ~/.cache/greycard/models, etc.)
     static std::string defaultModelsDir();
+
+    // Default dedicated folder where baked AI masks & 3D depth maps are stored.
+    static std::string defaultBakeDir();
+
+    // Save a single 16-bit zlib-compressed baked matte frame (.kbm) into dir.
+    static bool saveBakedFrame(const std::string& dir, int frameIdx, const cv::Mat& matte32f);
+
+    // Write manifest metadata (kinema_bake.txt) marking dir as a valid Kinema baked sequence.
+    static bool writeBakeManifest(const std::string& dir, int fStart, int fEnd, int stride,
+                                  int frameCount, const std::string& label);
+
+    // Load a baked frame from dir (with RAM LRU caching + automatic stride interpolation / nearest clamping).
+    bool loadBakedFrame(const std::string& dir, int frameIdx, cv::Mat& outMatte32f);
+
+    // Safely clear a Kinema-created baked sequence directory (only deletes if kinema_bake.txt marker exists).
+    bool clearBakedSequence(const std::string& dir);
 
     // Resolve .onnx model path from custom file override or models folder scan (depth 2).
     static std::string resolveModelPath(ModelKind kind, const std::string& modelsDir, const std::string& customFile);

@@ -1,4 +1,5 @@
 #include "KinemaCore.h"
+#include "SharedOrtBridge.h"
 
 #include <opencv2/imgproc.hpp>
 #include <zlib.h>
@@ -19,9 +20,16 @@
 
 namespace fs = std::filesystem;
 
+SHARED_ORT_BRIDGE_DEFINE_EXPORT()
+
 namespace kinema {
 
 namespace {
+
+SharedOrtBridge* sharedOrtBridge() {
+    static SharedOrtBridge* b = getCanonicalSharedOrtBridge();
+    return b;
+}
 
 constexpr float kImageNetMean[3] = {0.485f, 0.456f, 0.406f};
 constexpr float kImageNetStd[3]  = {0.229f, 0.224f, 0.225f};
@@ -87,17 +95,10 @@ KinemaCore& KinemaCore::instance() {
 }
 
 KinemaCore::~KinemaCore() {
-    std::lock_guard<std::mutex> lk(ortMutex_);
+    SharedOrtLockGuard lk(sharedOrtBridge());
     for (auto& s : sessions_) releaseSessionObjLocked(s);
     sessions_.clear();
-    if (cpuMemInfo_ && api_.tbl) {
-        api_.ReleaseMemoryInfo(cpuMemInfo_);
-        cpuMemInfo_ = nullptr;
-    }
-    if (env_ && api_.tbl) {
-        api_.ReleaseEnv(env_);
-        env_ = nullptr;
-    }
+    // Intentionally do NOT release shared OrtEnv / cpuMemInfo so peer OFX plugins stay safe.
 }
 
 std::string KinemaCore::expandHome(const std::string& path) {
@@ -136,6 +137,14 @@ std::string KinemaCore::defaultModelsDir() {
         }
     }
     return {};
+}
+
+std::string KinemaCore::defaultBakeDir() {
+    const char* envDir = std::getenv("KINEMA_BAKE_DIR");
+    if (envDir && *envDir) return expandHome(envDir);
+    const char* home = std::getenv("HOME");
+    if (home && *home) return std::string(home) + "/.cache/kinema/baked";
+    return "/tmp/kinema_baked";
 }
 
 std::string KinemaCore::resolveModelPath(ModelKind kind, const std::string& modelsDir, const std::string& customFile) {
@@ -350,6 +359,9 @@ uint64_t KinemaCore::computeFrameHash(const cv::Mat& luma32f) {
 }
 
 std::string KinemaCore::buildSignature(const InferenceRequest& req, const std::string& resolvedPath) {
+    if (!req.bakedDir.empty()) {
+        return "BAKE|" + expandHome(req.bakedDir);
+    }
     std::ostringstream oss;
     oss << static_cast<int>(req.kind) << "|"
         << ((req.kind == ModelKind::Panoptic) ? static_cast<int>(req.panopticTarget) : 0) << "|"
@@ -361,6 +373,21 @@ std::string KinemaCore::buildSignature(const InferenceRequest& req, const std::s
 
 bool KinemaCore::ensureRuntimeLocked(std::string& outErr) {
     if (ortHandle_ && api_.tbl && env_) return true;
+
+    // Adopt already-initialized process-wide ONNX Runtime & OrtEnv from peer OFX plugins (e.g. AIMaskDepth)
+    SharedOrtBridge* bridge = sharedOrtBridge();
+    if (bridge && bridge->apiTable && bridge->env && bridge->cpuMemInfo && bridge->defaultAlloc) {
+        dawnHandle_   = bridge->dawnHandle;
+        ortHandle_    = bridge->ortHandle;
+        api_.tbl      = bridge->apiTable;
+        env_          = static_cast<OrtEnv*>(bridge->env);
+        cpuMemInfo_   = static_cast<OrtMemoryInfo*>(bridge->cpuMemInfo);
+        defaultAlloc_ = static_cast<OrtAllocator*>(bridge->defaultAlloc);
+        hasCuda_      = (bridge->hasCuda != 0);
+        hasWebGPU_    = (bridge->hasWebGPU != 0);
+        ortVersion_   = bridge->ortVersion;
+        return true;
+    }
 
     std::vector<std::string> searchDirs;
     for (const char* var : {"KINEMA_ORT_LIB", "AIMASK_ORT_LIB"}) {
@@ -441,7 +468,7 @@ bool KinemaCore::ensureRuntimeLocked(std::string& outErr) {
     }
     api_.tbl = reinterpret_cast<const void* const*>(rawApi);
 
-    if (!checkOrt(api_, api_.CreateEnv(ORT_LOGGING_LEVEL_ERROR, "KinemaOFX", &env_), outErr)) return false;
+    if (!checkOrt(api_, api_.CreateEnv(ORT_LOGGING_LEVEL_ERROR, "OFXSharedORT", &env_), outErr)) return false;
     if (!checkOrt(api_, api_.CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &cpuMemInfo_), outErr)) return false;
     if (!checkOrt(api_, api_.GetAllocatorWithDefaultOptions(&defaultAlloc_), outErr)) return false;
 
@@ -459,6 +486,19 @@ bool KinemaCore::ensureRuntimeLocked(std::string& outErr) {
         }
         std::string rErr;
         checkOrt(api_, api_.ReleaseAvailableProviders(providers, nProv), rErr);
+    }
+
+    // Publish to process-wide bridge so peer plugins (e.g. AIMaskDepth) share one OrtEnv & WebGPU queue!
+    if (bridge) {
+        bridge->dawnHandle   = dawnHandle_;
+        bridge->ortHandle    = ortHandle_;
+        bridge->apiTable     = api_.tbl;
+        bridge->env          = env_;
+        bridge->cpuMemInfo   = cpuMemInfo_;
+        bridge->defaultAlloc = defaultAlloc_;
+        bridge->hasCuda      = hasCuda_ ? 1 : 0;
+        bridge->hasWebGPU    = hasWebGPU_ ? 1 : 0;
+        std::snprintf(bridge->ortVersion, sizeof(bridge->ortVersion), "%s", ortVersion_.c_str());
     }
     return true;
 }
@@ -1058,7 +1098,7 @@ void KinemaCore::cachePut(const std::string& sig, int frameIdx, uint64_t frameHa
 }
 
 bool KinemaCore::verifyModel(const InferenceRequest& req, std::string& outStatus) {
-    std::lock_guard<std::mutex> lk(ortMutex_);
+    SharedOrtLockGuard lk(sharedOrtBridge());
     std::string err;
     if (!ensureRuntimeLocked(err)) {
         outStatus = "Runtime error: " + err;
@@ -1079,7 +1119,7 @@ bool KinemaCore::verifyModel(const InferenceRequest& req, std::string& outStatus
 }
 
 void KinemaCore::unloadAllSessions() {
-    std::lock_guard<std::mutex> lk(ortMutex_);
+    SharedOrtLockGuard lk(sharedOrtBridge());
     for (auto& s : sessions_) releaseSessionObjLocked(s);
     sessions_.clear();
 }
@@ -1101,11 +1141,216 @@ size_t KinemaCore::ramCacheSize() const {
     return ramLru_.size();
 }
 
+namespace {
+
+std::string bakeFrameFilename(const std::string& dir, int frameIdx) {
+    std::ostringstream oss;
+    oss << dir << "/f_";
+    if (frameIdx < 0) {
+        oss << "m" << std::setw(6) << std::setfill('0') << (-frameIdx);
+    } else {
+        oss << std::setw(6) << std::setfill('0') << frameIdx;
+    }
+    oss << ".kbm";
+    return oss.str();
+}
+
+bool readKbmFile(const std::string& path, cv::Mat& outMatte32f) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return false;
+    uint32_t magic = 0;
+    int32_t hdr[3] = {0, 0, 0}; // w, h, compBytes
+    ifs.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+    ifs.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if (!ifs || magic != 0x314D424Bu || hdr[0] <= 0 || hdr[1] <= 0 ||
+        hdr[0] > 8192 || hdr[1] > 8192 || hdr[2] <= 0 || hdr[2] > 64 * 1024 * 1024) {
+        return false;
+    }
+    std::vector<uint8_t> comp(static_cast<size_t>(hdr[2]));
+    ifs.read(reinterpret_cast<char*>(comp.data()), hdr[2]);
+    if (!ifs) return false;
+
+    cv::Mat m16(hdr[1], hdr[0], CV_16UC1);
+    uLongf dstLen = static_cast<uLongf>(hdr[0]) * static_cast<uLongf>(hdr[1]) * sizeof(uint16_t);
+    if (uncompress(reinterpret_cast<Bytef*>(m16.data), &dstLen,
+                   comp.data(), static_cast<uLong>(comp.size())) != Z_OK) {
+        return false;
+    }
+    m16.convertTo(outMatte32f, CV_32FC1, 1.0 / 65535.0);
+    return true;
+}
+
+bool readBakeManifestRange(const std::string& dir, int& fStart, int& fEnd, int& stride) {
+    std::ifstream ifs(dir + "/kinema_bake.txt");
+    if (!ifs) return false;
+    fStart = 0; fEnd = 0; stride = 1;
+    std::string line;
+    bool gotStart = false, gotEnd = false;
+    while (std::getline(ifs, line)) {
+        if (line.rfind("fStart=", 0) == 0) { fStart = std::atoi(line.c_str() + 7); gotStart = true; }
+        else if (line.rfind("fEnd=", 0) == 0) { fEnd = std::atoi(line.c_str() + 5); gotEnd = true; }
+        else if (line.rfind("stride=", 0) == 0) { stride = std::max(1, std::atoi(line.c_str() + 7)); }
+    }
+    return gotStart && gotEnd && fEnd >= fStart;
+}
+
+} // namespace
+
+bool KinemaCore::saveBakedFrame(const std::string& dir, int frameIdx, const cv::Mat& matte32f) {
+    if (dir.empty() || matte32f.empty()) return false;
+    const std::string expDir = expandHome(dir);
+    std::error_code ec;
+    fs::create_directories(expDir, ec);
+    if (ec) return false;
+
+    cv::Mat clamped;
+    cv::min(cv::max(matte32f, 0.0f), 1.0f, clamped);
+    cv::Mat m16;
+    clamped.convertTo(m16, CV_16UC1, 65535.0);
+    if (!m16.isContinuous()) m16 = m16.clone();
+
+    const uLong srcLen = static_cast<uLong>(m16.rows) * static_cast<uLong>(m16.cols) * sizeof(uint16_t);
+    uLongf dstLen = compressBound(srcLen);
+    std::vector<uint8_t> comp(dstLen);
+    if (compress2(comp.data(), &dstLen, reinterpret_cast<const Bytef*>(m16.data), srcLen, 1) != Z_OK) {
+        return false;
+    }
+
+    std::ofstream ofs(bakeFrameFilename(expDir, frameIdx), std::ios::binary);
+    if (!ofs) return false;
+    const uint32_t magic = 0x314D424Bu; // "KBM1"
+    const int32_t hdr[3] = {m16.cols, m16.rows, static_cast<int32_t>(dstLen)};
+    ofs.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+    ofs.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+    ofs.write(reinterpret_cast<const char*>(comp.data()), static_cast<std::streamsize>(dstLen));
+    return static_cast<bool>(ofs);
+}
+
+bool KinemaCore::writeBakeManifest(const std::string& dir, int fStart, int fEnd, int stride,
+                                   int frameCount, const std::string& label) {
+    if (dir.empty()) return false;
+    const std::string expDir = expandHome(dir);
+    std::error_code ec;
+    fs::create_directories(expDir, ec);
+    std::ofstream ofs(expDir + "/kinema_bake.txt");
+    if (!ofs) return false;
+    ofs << "KINEMA_BAKE_V1\n"
+        << "fStart=" << fStart << "\n"
+        << "fEnd=" << fEnd << "\n"
+        << "stride=" << std::max(1, stride) << "\n"
+        << "count=" << frameCount << "\n"
+        << "label=" << label << "\n";
+    return static_cast<bool>(ofs);
+}
+
+bool KinemaCore::loadBakedFrame(const std::string& dir, int frameIdx, cv::Mat& outMatte32f) {
+    if (dir.empty()) return false;
+    const std::string expDir = expandHome(dir);
+    const std::string cacheSig = "BAKE|" + expDir;
+
+    // 1. Instant RAM LRU hit (~0.05ms, zero disk I/O!)
+    if (cacheGet(cacheSig, frameIdx, 0, outMatte32f, false)) {
+        return true;
+    }
+
+    // 2. Direct exact .kbm frame file hit on SSD (<0.4ms!)
+    if (readKbmFile(bakeFrameFilename(expDir, frameIdx), outMatte32f)) {
+        cachePut(cacheSig, frameIdx, 0, outMatte32f, false);
+        return true;
+    }
+
+    // 3. Stride interpolation or nearest-endpoint clamping if baked with stride > 1 or clip was trimmed
+    int fStart = 0, fEnd = 0, stride = 1;
+    if (readBakeManifestRange(expDir, fStart, fEnd, stride)) {
+        const int clampedF = std::max(fStart, std::min(fEnd, frameIdx));
+        if (clampedF != frameIdx && readKbmFile(bakeFrameFilename(expDir, clampedF), outMatte32f)) {
+            cachePut(cacheSig, frameIdx, 0, outMatte32f, false);
+            return true;
+        }
+        if (stride > 1) {
+            int rel = clampedF - fStart;
+            int prevF = fStart + (rel / stride) * stride;
+            int nextF = std::min(fEnd, prevF + stride);
+            cv::Mat mPrev, mNext;
+            bool okP = cacheGet(cacheSig, prevF, 0, mPrev, false) || readKbmFile(bakeFrameFilename(expDir, prevF), mPrev);
+            bool okN = (nextF != prevF) && (cacheGet(cacheSig, nextF, 0, mNext, false) || readKbmFile(bakeFrameFilename(expDir, nextF), mNext));
+            if (okP && okN && mPrev.size() == mNext.size()) {
+                float alpha = static_cast<float>(clampedF - prevF) / static_cast<float>(std::max(1, nextF - prevF));
+                cv::addWeighted(mPrev, 1.0f - alpha, mNext, alpha, 0.0, outMatte32f);
+                cachePut(cacheSig, frameIdx, 0, outMatte32f, false);
+                return true;
+            }
+            if (okP) {
+                outMatte32f = mPrev;
+                cachePut(cacheSig, frameIdx, 0, outMatte32f, false);
+                return true;
+            }
+            if (okN) {
+                outMatte32f = mNext;
+                cachePut(cacheSig, frameIdx, 0, outMatte32f, false);
+                return true;
+            }
+        }
+        // Fallback: search +-8 frames around clampedF
+        for (int d = 1; d <= 8; ++d) {
+            if (readKbmFile(bakeFrameFilename(expDir, clampedF - d), outMatte32f) ||
+                readKbmFile(bakeFrameFilename(expDir, clampedF + d), outMatte32f)) {
+                cachePut(cacheSig, frameIdx, 0, outMatte32f, false);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool KinemaCore::clearBakedSequence(const std::string& dir) {
+    if (dir.empty()) return false;
+    const std::string expDir = expandHome(dir);
+    std::error_code ec;
+    // Safety guard: ONLY remove directories that contain our own kinema_bake.txt marker!
+    if (!fs::is_regular_file(fs::path(expDir) / "kinema_bake.txt", ec)) {
+        return false;
+    }
+    fs::remove_all(expDir, ec);
+    // Clear RAM cache entries pointing to this baked folder
+    const std::string prefix = "BAKE|" + expDir + "#";
+    std::lock_guard<std::mutex> lk(cacheMutex_);
+    for (auto it = ramLru_.begin(); it != ramLru_.end(); ) {
+        if (it->key.rfind(prefix, 0) == 0) {
+            ramMap_.erase(it->key);
+            it = ramLru_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return !ec;
+}
+
 InferenceOutput KinemaCore::getOrInfer(const cv::Mat& rgb32f, const cv::Mat& luma32f, const InferenceRequest& req) {
     InferenceOutput out;
     if (rgb32f.empty() || rgb32f.type() != CV_32FC3) {
         out.error = "Invalid RGB input";
         return out;
+    }
+
+    // 0. BAKED MODE (AI OFF!): load pre-baked 16-bit mask/depth directly with ZERO AI inference!
+    if (!req.bakedDir.empty()) {
+        cv::Mat baked;
+        if (loadBakedFrame(req.bakedDir, req.frameIndex, baked)) {
+            out.matte32f = baked;
+            out.ok = true;
+            out.fromCache = true;
+            out.provider = "Baked (AI Off)";
+            out.modelName = "Baked";
+            return out;
+        }
+        // If user explicitly has a baked folder configured but it's missing/unreadable, report clearly
+        // instead of silently stalling playback with live AI unless they Reset Baked Mask.
+        std::error_code ec;
+        if (fs::is_directory(expandHome(req.bakedDir), ec)) {
+            out.error = "Baked frame missing in " + req.bakedDir + " (click Reset Baked Mask to re-enable AI)";
+            return out;
+        }
     }
 
     const std::string resolved = resolveModelPath(req.kind, req.modelsDir, req.customModelFile);
@@ -1151,8 +1396,8 @@ InferenceOutput KinemaCore::getOrInfer(const cv::Mat& rgb32f, const cv::Mat& lum
         }
     }
 
-    // 3. Run ONNX inference under runtime lock
-    std::lock_guard<std::mutex> lk(ortMutex_);
+    // 3. Run ONNX inference under process-wide shared ORT/WebGPU lock
+    SharedOrtLockGuard lk(sharedOrtBridge());
     std::string err;
     if (!ensureRuntimeLocked(err)) {
         out.error = err;

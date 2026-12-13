@@ -140,5 +140,7 @@ OfxPlugin* getSubjectAccentPlugin();
 OfxPlugin* getRelight3DPlugin();
 OfxPlugin* getCinematicHazePlugin();
 OfxPlugin* getPalettePlugin();
+OfxPlugin* getColorPunchPlugin();
+OfxPlugin* getColorCheckerPlugin();
 
 } // namespace kinema

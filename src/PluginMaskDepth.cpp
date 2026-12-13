@@ -1,3 +1,4 @@
+#include "KinemaBakeHelper.h"
 #include "KinemaCore.h"
 #include "KinemaMatte.h"
 #include "KinemaPlugins.h"
@@ -64,6 +65,7 @@ InferenceRequest readRequest(OfxParamSetHandle pSet, double time) {
     int sIdx = std::clamp(gSuites.getInt(pSet, kFrameStride, time, 0), 0, 2);
     r.frameStride = sIdx + 1;
     r.useDiskCache = (gSuites.getInt(pSet, kUseDiskCache, time, 0) != 0);
+    r.bakedDir = gSuites.getString(pSet, bake_params::kBakedClipDir);
     return r;
 }
 
@@ -86,6 +88,7 @@ OfxStatus onDescribe(OfxImageEffectHandle eff) {
     gSuites.prop->propSetInt(props, kOfxImageEffectPropSupportsMultiResolution, 0, 0);
     gSuites.prop->propSetInt(props, kOfxImageEffectPropSupportsMultipleClipPARs, 0, 0);
     gSuites.prop->propSetInt(props, kOfxImageEffectPropSupportsTiles, 0, 0);
+    gSuites.prop->propSetInt(props, kOfxImageEffectPropTemporalClipAccess, 0, 1);
     gSuites.prop->propSetString(props, kOfxImageEffectPluginRenderThreadSafety, 0, kOfxImageEffectRenderInstanceSafe);
     return kOfxStatOK;
 }
@@ -95,6 +98,7 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff) {
     gSuites.effect->clipDefine(eff, kOfxImageEffectSimpleSourceClipName, &srcP);
     gSuites.prop->propSetString(srcP, kOfxImageEffectPropSupportedComponents, 0, kOfxImageComponentRGBA);
     gSuites.prop->propSetInt(srcP, kOfxImageEffectPropSupportsTiles, 0, 0);
+    gSuites.prop->propSetInt(srcP, kOfxImageEffectPropTemporalClipAccess, 0, 1);
 
     gSuites.effect->clipDefine(eff, kOfxImageEffectOutputClipName, &dstP);
     gSuites.prop->propSetString(dstP, kOfxImageEffectPropSupportedComponents, 0, kOfxImageComponentRGBA);
@@ -178,6 +182,8 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff) {
     gSuites.defineBool(pSet, kUseDiskCache, "Persistent Disk Cache (~/.cache/kinema)",
                        "Save compressed 8-bit AI masks to disk so reopening projects is instant", 0);
 
+    defineBakeParams(gSuites, pSet, "Mask / Depth");
+
     gSuites.param->paramDefine(pSet, kOfxParamTypePushButton, kVerifyBtn, &p);
     gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Load / Verify Model");
 
@@ -224,6 +230,17 @@ OfxStatus onInstanceChanged(OfxImageEffectHandle inst, OfxPropertySetHandle inAr
 
     double time = 0.0;
     gSuites.prop->propGetDouble(inArgs, kOfxPropTime, 0, &time);
+
+    {
+        InferenceRequest req = readRequest(pSet, time);
+        const char* tag = (req.kind == ModelKind::Subject) ? "subject"
+                        : (req.kind == ModelKind::Depth)   ? "depth"
+                                                           : "panoptic";
+        const bool flipY = (gSuites.getInt(pSet, kFlipY, time, 1) != 0);
+        if (handleBakeButtonAction(gSuites, inst, pSet, name, time, req, flipY, tag, kStatus, kRefreshRev)) {
+            return kOfxStatOK;
+        }
+    }
 
     if (std::strcmp(name, kBrowseDirBtn) == 0) {
         std::string chosen = KinemaCore::openLinuxPicker(true, gSuites.getString(pSet, kModelsDir));
@@ -402,7 +419,7 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
 }
 
 OfxStatus pluginMain(const char* action, const void* handle,
-                     OfxPropertySetHandle inArgs, OfxPropertySetHandle /*outArgs*/) {
+                     OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs) {
     if (!action) return kOfxStatReplyDefault;
     auto eff = reinterpret_cast<OfxImageEffectHandle>(const_cast<void*>(handle));
     if (std::strcmp(action, kOfxActionLoad) == 0)
@@ -412,6 +429,8 @@ OfxStatus pluginMain(const char* action, const void* handle,
     if (std::strcmp(action, kOfxImageEffectActionDescribeInContext) == 0) return onDescribeInContext(eff);
     if (std::strcmp(action, kOfxActionCreateInstance) == 0) return kOfxStatOK;
     if (std::strcmp(action, kOfxActionDestroyInstance) == 0) return kOfxStatOK;
+    if (std::strcmp(action, kOfxImageEffectActionGetFramesNeeded) == 0)
+        return handleGetFramesNeededSingle(gSuites, inArgs, outArgs);
     if (std::strcmp(action, kOfxActionInstanceChanged) == 0) return onInstanceChanged(eff, inArgs);
     if (std::strcmp(action, kOfxImageEffectActionRender) == 0) return onRender(eff, inArgs);
     return kOfxStatReplyDefault;

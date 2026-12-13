@@ -1,3 +1,5 @@
+#include "KinemaColorChecker.h"
+#include "KinemaColorPunch.h"
 #include "KinemaCore.h"
 #include "KinemaGrading.h"
 #include "KinemaMatte.h"
@@ -61,11 +63,11 @@ int main(int argc, char** argv) {
         }
         auto numFn = reinterpret_cast<int(*)()>(dlsym(h, "OfxGetNumberOfPlugins"));
         auto getFn = reinterpret_cast<OfxPlugin*(*)(int)>(dlsym(h, "OfxGetPlugin"));
-        if (!numFn || !getFn || numFn() != 6) {
-            std::cerr << "FAIL: Expected 6 OFX plugins, got " << (numFn ? numFn() : -1) << "\n";
+        if (!numFn || !getFn || numFn() != 8) {
+            std::cerr << "FAIL: Expected 8 OFX plugins, got " << (numFn ? numFn() : -1) << "\n";
             return 1;
         }
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 8; ++i) {
             OfxPlugin* p = getFn(i);
             std::cout << "PASS: Plugin[" << i << "] -> " << p->pluginIdentifier
                       << " v" << p->pluginVersionMajor << "." << p->pluginVersionMinor << "\n";
@@ -262,5 +264,230 @@ int main(int argc, char** argv) {
         std::cout << (okExport ? "PASS" : "FAIL") << " [Kinema Palette .cube export]\n";
     }
 
-    return (ok1 && ok2 && ok3 && okDof && okAccent && okRelight && okHaze && okPalette) ? 0 : 1;
+    // 4. Test Bake AI Mask / 3D Depth -> Zero-AI Playback + Stride Interpolation + Clean Reset
+    bool okBake = false;
+    {
+        const std::string bakeDir = "/tmp/kinema_test_bake_seq";
+        core.clearBakedSequence(bakeDir);
+        cv::Mat d0(280, 504, CV_32FC1, cv::Scalar(0.20f));
+        cv::Mat d2(280, 504, CV_32FC1, cv::Scalar(0.80f));
+        bool s0 = KinemaCore::saveBakedFrame(bakeDir, 0, d0);
+        bool s2 = KinemaCore::saveBakedFrame(bakeDir, 2, d2);
+        bool wm = KinemaCore::writeBakeManifest(bakeDir, 0, 2, 2, 2, "depth_test");
+        core.unloadAllSessions(); // Turn AI OFF completely!
+
+        InferenceRequest bReq;
+        bReq.kind = ModelKind::Depth;
+        bReq.bakedDir = bakeDir;
+        bReq.frameIndex = 0;
+        auto tb0 = std::chrono::steady_clock::now();
+        InferenceOutput b0 = core.getOrInfer(rgb, luma, bReq);
+        bReq.frameIndex = 1; // Interpolated between f=0 (0.20) and f=2 (0.80) => should be ~0.50!
+        InferenceOutput b1 = core.getOrInfer(rgb, luma, bReq);
+        auto tb1 = std::chrono::steady_clock::now();
+        double bakeMs = std::chrono::duration<double, std::milli>(tb1 - tb0).count() * 0.5;
+
+        float v0 = b0.ok ? b0.matte32f.at<float>(100, 100) : -1.0f;
+        float v1 = b1.ok ? b1.matte32f.at<float>(100, 100) : -1.0f;
+        bool cleared = core.clearBakedSequence(bakeDir);
+        okBake = s0 && s2 && wm && b0.ok && b1.ok && cleared &&
+                 (b0.provider == "Baked (AI Off)") &&
+                 std::abs(v0 - 0.20f) < 1e-3f && std::abs(v1 - 0.50f) < 1e-2f;
+        std::cout << (okBake ? "PASS" : "FAIL") << " [Kinema Bake 16-bit AI-Off] provider=\"" << b0.provider
+                  << "\" v0=" << v0 << " v1_interp=" << v1 << " time=" << bakeMs << "ms/f\n";
+    }
+
+    // 5. Test Kinema Palette Skin Tone Perfector (Standalone yellow-cast fix + blue sky untouched)
+    bool okSkin = false;
+    {
+        cv::Mat testImg(128, 256, CV_32FC3);
+        // Left half: yellow-tinted camera skin cast (sRGB 0.75, 0.67, 0.42)
+        // Right half: pure blue sky (sRGB 0.22, 0.50, 0.90)
+        testImg(cv::Rect(0, 0, 128, 128)).setTo(cv::Scalar(0.75f, 0.67f, 0.42f));
+        testImg(cv::Rect(128, 0, 128, 128)).setTo(cv::Scalar(0.22f, 0.50f, 0.90f));
+
+        Lut3D idLut = buildIdentityLut(17);
+        PaletteParams pp;
+        pp.skin.toneCorrect = 0.85f;
+        pp.skin.warmthRosy  = 0.35f;
+        pp.skin.uniformity  = 0.40f;
+        pp.skin.lumaLift    = 0.10f;
+        pp.masterMix        = 1.0f;
+
+        cv::Mat fixed = applyPaletteLut(testImg, idLut, pp);
+        cv::Vec3f skinIn  = testImg.at<cv::Vec3f>(64, 64);
+        cv::Vec3f skinOut = fixed.at<cv::Vec3f>(64, 64);
+        cv::Vec3f skyIn   = testImg.at<cv::Vec3f>(64, 192);
+        cv::Vec3f skyOut  = fixed.at<cv::Vec3f>(64, 192);
+
+        // Yellow cast removed => (R - G) increases noticeably toward rosy peach, while sky stays untouched!
+        float rgIn  = skinIn[0] - skinIn[1];
+        float rgOut = skinOut[0] - skinOut[1];
+        float skyDiff = std::abs(skyOut[0] - skyIn[0]) + std::abs(skyOut[1] - skyIn[1]) + std::abs(skyOut[2] - skyIn[2]);
+        okSkin = (rgOut > rgIn + 0.04f) && (skyDiff < 0.005f);
+        std::cout << (okSkin ? "PASS" : "FAIL") << " [Kinema Palette Skin Perfector] yellowSkin("
+                  << skinIn[0] << "," << skinIn[1] << "," << skinIn[2] << ") -> ("
+                  << skinOut[0] << "," << skinOut[1] << "," << skinOut[2]
+                  << ") skyDiff=" << skyDiff << "\n";
+    }
+
+    // 6. Test Kinema Color Punch (Log Pre-LUT Safety + Sweet/Wet + Gritty/Wet + 1080p speed)
+    bool okPunch = false;
+    {
+        // Log footage test: black floor 0.09, midtones 0.42, highlight 0.88
+        cv::Mat logImg(720, 1280, CV_32FC3);
+        logImg(cv::Rect(0, 0, 420, 720)).setTo(cv::Scalar(0.09f, 0.09f, 0.09f));
+        logImg(cv::Rect(420, 0, 440, 720)).setTo(cv::Scalar(0.46f, 0.38f, 0.32f));
+        logImg(cv::Rect(860, 0, 420, 720)).setTo(cv::Scalar(0.88f, 0.86f, 0.84f));
+
+        ColorPunchParams cp;
+        cp.inputSpace = InputSignalMode::LogPreLut;
+        cp.colorPunch = 0.75f;
+        cp.subDensity = 0.55f;
+        cp.wetness    = 0.65f;
+        cp.grit       = 0.50f;
+        cp.sweetness  = 0.35f;
+        cp.highlightGuard = 0.90f;
+
+        auto tp0 = std::chrono::steady_clock::now();
+        cv::Mat punchedLog = renderColorPunch(logImg, cp);
+        auto tp1 = std::chrono::steady_clock::now();
+        double msPunch = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+
+        cv::Vec3f blk = punchedLog.at<cv::Vec3f>(360, 200);
+        cv::Vec3f hi  = punchedLog.at<cv::Vec3f>(360, 1000);
+        double pmn = 0, pmx = 0;
+        cv::minMaxLoc(punchedLog, &pmn, &pmx);
+
+        // Verify Linear HDR preserves > 1.0 highlights
+        cv::Mat hdrImg(64, 64, CV_32FC3, cv::Scalar(2.4f, 1.8f, 1.2f));
+        ColorPunchParams cpHdr = cp;
+        cpHdr.inputSpace = InputSignalMode::LinearHDR;
+        cv::Mat punchedHdr = renderColorPunch(hdrImg, cpHdr);
+        float hdrPeak = punchedHdr.at<cv::Vec3f>(32, 32)[0];
+
+        okPunch = std::isfinite(pmn) && std::isfinite(pmx) &&
+                  (blk[0] >= 0.06f) && (hi[0] <= 0.96f) && (hdrPeak > 1.8f);
+        std::cout << (okPunch ? "PASS" : "FAIL") << " [Kinema Color Punch Log/HDR 720p] time=" << msPunch
+                  << "ms logBlack=" << blk[0] << " logHi=" << hi[0] << " hdrPeak=" << hdrPeak << "\n";
+    }
+
+    // 7. Test Kinema Color Checker (24-Patch ColorChecker Classic: S-Log3, HLG, UniversalLog, Auto-Detect, 3x3 & 3x6, .cube export)
+    bool okChecker = false;
+    {
+        auto encodeSLog3 = [](float x) -> float {
+            if (x >= 0.01125f) return (420.0f + std::log10((x + 0.01f) / 0.19f) * 261.5f) / 1023.0f;
+            return (x * (171.2102946929f - 95.0f) / 0.01125f + 95.0f) / 1023.0f;
+        };
+        auto encodeHLG = [](float x) -> float {
+            x = std::max(0.0f, x);
+            constexpr float a = 0.17883277f, b = 0.28466892f, c = 0.55991073f;
+            if (x <= 1.0f / 12.0f) return std::sqrt(3.0f * x);
+            return a * std::log(12.0f * x - b) + c;
+        };
+
+        const auto& refLin = getColorCheckerRefLinear709();
+        // Simulate a camera with strong yellow-green cast + cross-talk + 0.65-stop underexposure
+        auto distortCamLin = [](const cv::Vec3f& c) -> cv::Vec3f {
+            float r = 0.62f * (1.06f * c[0] + 0.10f * c[1] - 0.02f * c[2]);
+            float g = 0.62f * (0.04f * c[0] + 1.18f * c[1] + 0.05f * c[2]);
+            float b = 0.62f * (-0.01f * c[0] + 0.06f * c[1] + 0.78f * c[2]);
+            return cv::Vec3f(std::max(0.0f, r), std::max(0.0f, g), std::max(0.0f, b));
+        };
+
+        // Render synthetic 1280x720 studio scene with ColorChecker card at [0.22..0.78, 0.18..0.82] in S-Log3
+        const int cw = 1280, ch = 720;
+        cv::Mat slogFrame(ch, cw, CV_32FC3, cv::Scalar(encodeSLog3(0.24f), encodeSLog3(0.26f), encodeSLog3(0.22f)));
+        const int x0 = static_cast<int>(cw * 0.22f), y0 = static_cast<int>(ch * 0.18f);
+        const int x1 = static_cast<int>(cw * 0.78f), y1 = static_cast<int>(ch * 0.82f);
+        const int cardW = x1 - x0, cardH = y1 - y0;
+        // Dark matte card frame
+        cv::rectangle(slogFrame, cv::Point(x0, y0), cv::Point(x1, y1),
+                      cv::Scalar(encodeSLog3(0.015f), encodeSLog3(0.015f), encodeSLog3(0.015f)), -1);
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 6; ++c) {
+                int px0 = x0 + static_cast<int>((c + 0.10f) / 6.0f * cardW);
+                int px1 = x0 + static_cast<int>((c + 0.90f) / 6.0f * cardW);
+                int py0 = y0 + static_cast<int>((r + 0.10f) / 4.0f * cardH);
+                int py1 = y0 + static_cast<int>((r + 0.90f) / 4.0f * cardH);
+                cv::Vec3f cam = distortCamLin(refLin[r * 6 + c]);
+                cv::Scalar col(encodeSLog3(cam[0]), encodeSLog3(cam[1]), encodeSLog3(cam[2]));
+                cv::rectangle(slogFrame, cv::Point(px0, py0), cv::Point(px1, py1), col, -1);
+            }
+        }
+
+        // Auto-detect corners on the S-Log3 frame!
+        std::array<cv::Point2f, 4> detCorners{};
+        bool detected = autoDetectColorChecker(slogFrame, CheckerSourceSpace::SLog3_SGamut3, detCorners);
+        std::array<cv::Point2f, 4> trueCorners = {
+            cv::Point2f(0.22f, 0.18f), cv::Point2f(0.78f, 0.18f),
+            cv::Point2f(0.78f, 0.82f), cv::Point2f(0.22f, 0.82f)
+        };
+        const auto useCorners = detected ? detCorners : trueCorners;
+
+        // Sample & solve S-Log3 -> Rec.709 (3x3 Matrix + 3x6 RootPoly)
+        auto sampledSLog = sampleCheckerPatches(slogFrame, useCorners, 0);
+        ColorCheckerCalibration cal3x3 = solveColorChecker(
+            sampledSLog, CheckerSourceSpace::SLog3_SGamut3, CheckerTargetSpace::Rec709,
+            CheckerSolveMode::Matrix3x3, 0.15f);
+        ColorCheckerCalibration cal3x6 = solveColorChecker(
+            sampledSLog, CheckerSourceSpace::SLog3_SGamut3, CheckerTargetSpace::Rec709,
+            CheckerSolveMode::RootPoly3x6, 0.15f);
+        ColorCheckerCalibration calPreLut = solveColorChecker(
+            sampledSLog, CheckerSourceSpace::SLog3_SGamut3, CheckerTargetSpace::KeepSourceLog,
+            CheckerSolveMode::Matrix3x3, 0.15f);
+        ColorCheckerCalibration calUniLog = solveColorChecker(
+            sampledSLog, CheckerSourceSpace::UniversalLog, CheckerTargetSpace::Rec709,
+            CheckerSolveMode::Matrix3x3, 0.15f);
+
+        // Also test HLG (Rec.2020) -> Rec.709
+        std::array<cv::Vec3f, 24> sampledHlg{};
+        for (int i = 0; i < 24; ++i) {
+            cv::Vec3f cam = distortCamLin(refLin[i]);
+            sampledHlg[i] = cv::Vec3f(encodeHLG(cam[0]), encodeHLG(cam[1]), encodeHLG(cam[2]));
+        }
+        ColorCheckerCalibration calHlg = solveColorChecker(
+            sampledHlg, CheckerSourceSpace::HLG_Rec2020, CheckerTargetSpace::Rec709,
+            CheckerSolveMode::Matrix3x3, 0.15f);
+
+        // Apply + benchmark at 720p + overlay + serialize round-trip + .cube LUT export
+        ColorCheckerApplyParams ap;
+        auto tc0 = std::chrono::steady_clock::now();
+        cv::Mat graded = applyColorChecker(slogFrame, cal3x3, ap);
+        auto tc1 = std::chrono::steady_clock::now();
+        double msChecker = std::chrono::duration<double, std::milli>(tc1 - tc0).count();
+        drawColorCheckerOverlay(graded, useCorners, &cal3x3, 0);
+
+        std::string ser = serializeCalibration(cal3x6);
+        ColorCheckerCalibration deser;
+        bool okSer = deserializeCalibration(ser, deser) && deser.valid &&
+                     std::abs(deser.deltaEAfter - cal3x6.deltaEAfter) < 1e-2f &&
+                     std::abs(deser.mat3x6[0][3] - cal3x6.mat3x6[0][3]) < 1e-4f;
+
+        std::string tmpCheckerCube = "/tmp/kinema_test_colorchecker.cube";
+        std::string errC;
+        bool okCube = exportColorCheckerCubeLut(tmpCheckerCube, cal3x3, ap, "KinemaCheckerTest", &errC);
+        if (okCube) {
+            okCube = (std::filesystem::file_size(tmpCheckerCube) > 400000);
+            std::filesystem::remove(tmpCheckerCube);
+        }
+
+        double cmn = 0, cmx = 0;
+        cv::minMaxLoc(graded, &cmn, &cmx);
+        okChecker = detected && cal3x3.valid && cal3x6.valid && calPreLut.valid && calUniLog.valid && calHlg.valid &&
+                    (cal3x3.deltaEBefore > 8.0f) && (cal3x3.deltaEAfter < 2.0f) &&
+                    (cal3x6.deltaEAfter < 1.5f) && (calUniLog.deltaEAfter < 3.5f) &&
+                    (calHlg.deltaEAfter < 3.5f) &&
+                    okSer && okCube && std::isfinite(cmn) && std::isfinite(cmx);
+
+        std::cout << (okChecker ? "PASS" : "FAIL") << " [Kinema Color Checker 24-Patch] detect="
+                  << (detected ? "YES" : "NO")
+                  << " SLog3(3x3 dE " << cal3x3.deltaEBefore << "->" << cal3x3.deltaEAfter
+                  << ", 3x6 dE->" << cal3x6.deltaEAfter
+                  << ", UniLog dE->" << calUniLog.deltaEAfter
+                  << ", HLG dE->" << calHlg.deltaEAfter
+                  << ") ser=" << okSer << " cube=" << okCube << " time=" << msChecker << "ms\n";
+    }
+
+    return (ok1 && ok2 && ok3 && okDof && okAccent && okRelight && okHaze && okPalette && okBake && okSkin && okPunch && okChecker) ? 0 : 1;
 }
