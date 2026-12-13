@@ -84,6 +84,10 @@ Restart Lightworks and open **VFX → Kinema**.
 ## Contributing
 Contributions, bug reports, new optical effects, performance improvements, and platform ports are warmly welcome! Feel free to open an issue or submit a pull request.
 
+## Support This Project
+
+Kinema is completely free and open-source. Building, testing, and refining these plugins takes meaningful time and resources — if this suite helps your editing workflow and you would like to support ongoing development, any contribution via **[PayPal](https://paypal.me/DanasAnis)** is deeply appreciated. Thank you!
+
 ## License & Third-Party Notices
 - Kinema Effects Suite source code is licensed under the **[MIT License](LICENSE)**.
 - OpenFX API headers in `third_party/openfx/include/` are licensed under the **[BSD-3-Clause License](third_party/openfx/LICENSE)** by the OpenFX project.
