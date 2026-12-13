@@ -1396,6 +1396,13 @@ InferenceOutput KinemaCore::getOrInfer(const cv::Mat& rgb32f, const cv::Mat& lum
         }
     }
 
+    // Skip cold AI neural inference on tiny UI effect-browser preview thumbnails
+    // (e.g. Lightworks "Add Effect" panel tiles <= 320x240) so opening the panel is instant and zero-VRAM.
+    if (rgb32f.cols <= 320 && rgb32f.rows <= 240) {
+        out.error = "Skipped AI inference for tiny UI thumbnail";
+        return out;
+    }
+
     // 3. Run ONNX inference under process-wide shared ORT/WebGPU lock
     SharedOrtLockGuard lk(sharedOrtBridge());
     std::string err;
