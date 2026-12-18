@@ -21,23 +21,99 @@ inline float clamp01(float v) { return clampF(v, 0.0f, 1.0f); }
 // Standard Cinema Transfer Functions (EOTF / OETF) & Primary Matrices
 // ============================================================================
 
-inline float srgbToLin(float c) {
+inline float srgbToLinExact(float c) {
     if (c <= 0.0f) return 0.0f;
     return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
 }
-inline float linToSrgb(float c) {
+inline float linToSrgbExact(float c) {
     if (c <= 0.0f) return 0.0f;
     return (c <= 0.0031308f) ? (12.92f * c) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
 }
-
-// HLG (ARIB STD-B67 / ITU-R BT.2100) scene-referred [0..1] <-> display signal [0..1]
-inline float hlgToLin(float e) {
+inline float hlgToLinExact(float e) {
     constexpr float a = 0.17883277f;
     constexpr float b = 0.28466892f;
     constexpr float c = 0.55991073f;
     e = std::max(0.0f, e);
     if (e <= 0.5f) return (e * e) / 3.0f;
     return (std::exp((e - c) / a) + b) / 12.0f;
+}
+inline float slog3ToLinExact(float y) {
+    if (y >= 171.2102946929f / 1023.0f) {
+        return std::pow(10.0f, ((y * 1023.0f - 420.0f) / 261.5f)) * (0.18f + 0.01f) - 0.01f;
+    }
+    return (y * 1023.0f - 95.0f) * 0.01125000f / (171.2102946929f - 95.0f);
+}
+inline float clog2ToLinExact(float y) {
+    constexpr float cut = 0.092864125f;
+    if (y >= cut) {
+        return (std::pow(10.0f, (y - cut) / 0.24136077f) - 1.0f) / 87.099375f;
+    }
+    return -(std::pow(10.0f, (cut - y) / 0.24136077f) - 1.0f) / 87.099375f;
+}
+inline float vlogToLinExact(float y) {
+    constexpr float cut2 = 0.181f;
+    constexpr float b = 0.00873f;
+    constexpr float c = 0.241514f;
+    constexpr float d = 0.598206f;
+    if (y < cut2) return (y - 0.125f) / 5.6f;
+    return std::pow(10.0f, (y - d) / c) - b;
+}
+inline float flog2ToLinExact(float y) {
+    constexpr float a = 5.555556f, b = 0.064829f, c = 0.245281f, d = 0.384316f;
+    constexpr float e = 8.799461f, f = 0.092864f, cut2 = 0.100686685370811f;
+    if (y >= cut2) return (std::pow(10.0f, (y - d) / c) - b) / a;
+    return (y - f) / e;
+}
+
+// Fast 4096-entry 1D EOTF/OETF LUTs over [0..1] (exact math fallback outside [0..1])
+struct CheckerTransferLuts {
+    static constexpr int N = 4096;
+    float srgb2lin[N + 1];
+    float lin2srgb[N + 1];
+    float hlg2lin[N + 1];
+    float slog32lin[N + 1];
+    float clog22lin[N + 1];
+    float vlog2lin[N + 1];
+    float flog22lin[N + 1];
+    CheckerTransferLuts() {
+        for (int i = 0; i <= N; ++i) {
+            float u = static_cast<float>(i) / static_cast<float>(N);
+            srgb2lin[i]  = srgbToLinExact(u);
+            lin2srgb[i]  = linToSrgbExact(u);
+            hlg2lin[i]   = hlgToLinExact(u);
+            slog32lin[i] = slog3ToLinExact(u);
+            clog22lin[i] = clog2ToLinExact(u);
+            vlog2lin[i]  = vlogToLinExact(u);
+            flog22lin[i] = flog2ToLinExact(u);
+        }
+    }
+    static inline float lookup(const float* tbl, float u) {
+        float f = clamp01(u) * static_cast<float>(N);
+        int i0 = static_cast<int>(f);
+        int i1 = (i0 < N) ? (i0 + 1) : N;
+        float t = f - static_cast<float>(i0);
+        return tbl[i0] * (1.0f - t) + tbl[i1] * t;
+    }
+};
+
+inline const CheckerTransferLuts& checkerLuts() {
+    static const CheckerTransferLuts kLuts;
+    return kLuts;
+}
+
+inline float srgbToLin(float c) {
+    if (c <= 0.0f) return 0.0f;
+    return (c <= 1.0f) ? CheckerTransferLuts::lookup(checkerLuts().srgb2lin, c) : srgbToLinExact(c);
+}
+inline float linToSrgb(float c) {
+    if (c <= 0.0f) return 0.0f;
+    return (c <= 1.0f) ? CheckerTransferLuts::lookup(checkerLuts().lin2srgb, c) : linToSrgbExact(c);
+}
+
+// HLG (ARIB STD-B67 / ITU-R BT.2100) scene-referred [0..1] <-> display signal [0..1]
+inline float hlgToLin(float e) {
+    if (e <= 0.0f) return 0.0f;
+    return (e <= 1.0f) ? CheckerTransferLuts::lookup(checkerLuts().hlg2lin, e) : hlgToLinExact(e);
 }
 inline float linToHlg(float l) {
     constexpr float a = 0.17883277f;
@@ -50,10 +126,7 @@ inline float linToHlg(float l) {
 
 // Sony S-Log3 exact EOTF / OETF (scene linear reflection where 18% grey = 0.18 -> ~0.410)
 inline float slog3ToLin(float y) {
-    if (y >= 171.2102946929f / 1023.0f) {
-        return std::pow(10.0f, ((y * 1023.0f - 420.0f) / 261.5f)) * (0.18f + 0.01f) - 0.01f;
-    }
-    return (y * 1023.0f - 95.0f) * 0.01125000f / (171.2102946929f - 95.0f);
+    return (y >= 0.0f && y <= 1.0f) ? CheckerTransferLuts::lookup(checkerLuts().slog32lin, y) : slog3ToLinExact(y);
 }
 inline float linToSlog3(float x) {
     if (x >= 0.01125000f) {
@@ -64,11 +137,7 @@ inline float linToSlog3(float x) {
 
 // Canon C-Log2 exact EOTF / OETF
 inline float clog2ToLin(float y) {
-    constexpr float cut = 0.092864125f;
-    if (y >= cut) {
-        return (std::pow(10.0f, (y - cut) / 0.24136077f) - 1.0f) / 87.099375f;
-    }
-    return -(std::pow(10.0f, (cut - y) / 0.24136077f) - 1.0f) / 87.099375f;
+    return (y >= 0.0f && y <= 1.0f) ? CheckerTransferLuts::lookup(checkerLuts().clog22lin, y) : clog2ToLinExact(y);
 }
 inline float linToClog2(float x) {
     constexpr float cut = 0.092864125f;
@@ -80,12 +149,7 @@ inline float linToClog2(float x) {
 
 // Panasonic V-Log exact EOTF / OETF
 inline float vlogToLin(float y) {
-    constexpr float cut2 = 0.181f;
-    constexpr float b = 0.00873f;
-    constexpr float c = 0.241514f;
-    constexpr float d = 0.598206f;
-    if (y < cut2) return (y - 0.125f) / 5.6f;
-    return std::pow(10.0f, (y - d) / c) - b;
+    return (y >= 0.0f && y <= 1.0f) ? CheckerTransferLuts::lookup(checkerLuts().vlog2lin, y) : vlogToLinExact(y);
 }
 inline float linToVlog(float x) {
     constexpr float cut1 = 0.01f;
@@ -98,10 +162,7 @@ inline float linToVlog(float x) {
 
 // Fujifilm F-Log2 exact EOTF / OETF
 inline float flog2ToLin(float y) {
-    constexpr float a = 5.555556f, b = 0.064829f, c = 0.245281f, d = 0.384316f;
-    constexpr float e = 8.799461f, f = 0.092864f, cut2 = 0.100686685370811f;
-    if (y >= cut2) return (std::pow(10.0f, (y - d) / c) - b) / a;
-    return (y - f) / e;
+    return (y >= 0.0f && y <= 1.0f) ? CheckerTransferLuts::lookup(checkerLuts().flog22lin, y) : flog2ToLinExact(y);
 }
 inline float linToFlog2(float x) {
     constexpr float a = 5.555556f, b = 0.064829f, c = 0.245281f, d = 0.384316f;

@@ -126,104 +126,111 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff) {
     gSuites.effect->getParamSet(eff, &pSet);
     OfxPropertySetHandle p = nullptr;
 
-    // --- Optics & Focus Controls ---
+    constexpr const char* kGrpOptics = "grpBokehOptics";
+    constexpr const char* kGrpAI     = "grpAICache";
+
+    // --- Core Focus Controls ---
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kFocusMode, &p);
     gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Focus Mode");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Manual Focus Distance (Rack Focus)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Focus Point (Auto-Lock on X/Y)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Manual Distance (Rack)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Focus Point (Auto-Lock)");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
 
+    gSuites.defineDouble(pSet, kFocusDistance, "Focus Distance",
+                         "0 = Near, 1 = Far. Keyframe for cinematic rack-focus pulls", 0.30, 0.0, 1.0, 0.0, 1.0, true);
+    gSuites.defineDouble(pSet, kFocusRange, "DOF Width",
+                         "Width of the razor-sharp in-focus plane", 0.15, 0.01, 0.70, 0.01, 0.50, true);
+    gSuites.defineDouble(pSet, kMaxBlur, "Aperture",
+                         "Maximum optical bokeh disc radius in pixels", 16.0, 0.0, 48.0, 0.0, 36.0, true);
+
     gSuites.param->paramDefine(pSet, kOfxParamTypeDouble2D, kFocusPoint, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Focus Point (X / Y)");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Focus Point");
+    gSuites.prop->propSetString(p, kOfxParamPropHint, 0, "Target X/Y point used in Focus Point (Auto-Lock) mode");
     gSuites.prop->propSetString(p, kOfxParamPropDoubleType, 0, kOfxParamDoubleTypeXYAbsolute);
     gSuites.prop->propSetString(p, kOfxParamPropDefaultCoordinateSystem, 0, kOfxParamCoordinatesNormalised);
     gSuites.prop->propSetDouble(p, kOfxParamPropDefault, 0, 0.5);
     gSuites.prop->propSetDouble(p, kOfxParamPropDefault, 1, 0.5);
     gSuites.prop->propSetInt(p, kOfxParamPropAnimates, 0, 1);
 
-    gSuites.defineDouble(pSet, kFocusSmooth, "Auto-Focus Anti-Hunt Smooth",
-                         "Damps frame-to-frame depth jitter in Focus Point mode (higher = steadier cinema follow-focus)",
-                         0.80, 0.0, 0.98, 0.0, 0.95, false);
-
-    gSuites.defineDouble(pSet, kFocusDistance, "Focus Distance (0=Near, 1=Far)",
-                         "Keyframe this slider for cinematic rack-focus pulls", 0.30, 0.0, 1.0, 0.0, 1.0, true);
-    gSuites.defineDouble(pSet, kFocusRange, "Depth of Field Width",
-                         "Width of the razor-sharp in-focus plane", 0.15, 0.01, 0.70, 0.01, 0.50, true);
-    gSuites.defineDouble(pSet, kMaxBlur, "Aperture Blur (px)",
-                         "Maximum optical bokeh disc radius", 16.0, 0.0, 48.0, 0.0, 36.0, true);
-    gSuites.defineDouble(pSet, kNearBlur, "Foreground Blur Scale",
-                         "Strength of near/foreground out-of-focus blur", 1.0, 0.0, 2.0, 0.0, 2.0, true);
-    gSuites.defineDouble(pSet, kFarBlur, "Background Blur Scale",
-                         "Strength of far/background out-of-focus blur", 1.0, 0.0, 2.0, 0.0, 2.0, true);
-    gSuites.defineDouble(pSet, kBokehHighlights, "Bokeh Specular Bloom",
-                         "Boosts bright specular highlights into glowing cinema bokeh discs", 0.65, 0.0, 2.0, 0.0, 1.5, false);
-    gSuites.defineDouble(pSet, kBokehThresh, "Specular Threshold",
-                         "Luminance threshold above which highlights bloom into bokeh balls", 0.72, 0.40, 0.98, 0.40, 0.98, false);
-    gSuites.defineDouble(pSet, kAnamorphic, "Anamorphic Oval Squeeze",
-                         "1.0 = spherical cinema lens; 0.55-0.75 = vertical anamorphic oval bokeh", 1.0, 0.45, 1.5, 0.5, 1.25, false);
-
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kBokehQuality, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Bokeh Quality");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Fast Preview (16 taps)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Cinema Quality (28 taps)");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Quality");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Fast (16 taps)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Cinema (28 taps)");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 1);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kViewMode, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "View Mode");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Final Optical DOF");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Focus Plane Overlay (Green = Sharp)");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "View");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Final DOF");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Focus Plane (Green)");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "3D Depth Map");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "CoC Blur Map (Blue=Near, Red=Far)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "CoC Blur Map");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 4, "Split Before / After");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
 
+    // --- Bokeh Optics Tuning ---
+    gSuites.defineGroup(pSet, kGrpOptics, "Bokeh Optics", false, "Near/far blur balance, specular bloom, anamorphic squeeze & anti-hunt");
+    gSuites.defineDouble(pSet, kNearBlur,        "Near Blur",   "Strength of near/foreground out-of-focus blur", 1.0, 0.0, 2.0, 0.0, 2.0, true, kGrpOptics);
+    gSuites.defineDouble(pSet, kFarBlur,         "Far Blur",    "Strength of far/background out-of-focus blur", 1.0, 0.0, 2.0, 0.0, 2.0, true, kGrpOptics);
+    gSuites.defineDouble(pSet, kBokehHighlights, "Specular",    "Boosts bright specular highlights into glowing cinema bokeh discs", 0.65, 0.0, 2.0, 0.0, 1.5, false, kGrpOptics);
+    gSuites.defineDouble(pSet, kBokehThresh,     "Threshold",   "Luminance threshold above which highlights bloom into bokeh balls", 0.72, 0.40, 0.98, 0.40, 0.98, false, kGrpOptics);
+    gSuites.defineDouble(pSet, kAnamorphic,      "Anamorphic",  "1.0 = spherical; 0.55-0.75 = vertical anamorphic oval bokeh", 1.0, 0.45, 1.5, 0.5, 1.25, false, kGrpOptics);
+    gSuites.defineDouble(pSet, kFocusSmooth,     "Anti-Hunt",   "Damps frame-to-frame depth jitter in Focus Point mode", 0.80, 0.0, 0.98, 0.0, 0.95, false, kGrpOptics);
+
+    defineBakeParams(gSuites, pSet, "3D Depth");
+
     // --- Shared AI Depth Model & Cache ---
+    gSuites.defineGroup(pSet, kGrpAI, "AI & Cache", false, "Model folder, GPU backend, depth quality & cache settings");
     const std::string defDir = KinemaCore::defaultModelsDir();
     gSuites.param->paramDefine(pSet, kOfxParamTypeString, kModelsDir, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Models Folder");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Models");
     gSuites.prop->propSetString(p, kOfxParamPropDefault, 0, defDir.c_str());
     gSuites.prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsDirectoryPath);
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypePushButton, kBrowseDirBtn, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Browse Models Folder...");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Browse Models...");
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeString, kCustomFile, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Custom Depth .onnx (Optional)");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Custom Model");
     gSuites.prop->propSetString(p, kOfxParamPropDefault, 0, "");
     gSuites.prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsFilePath);
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypePushButton, kBrowseFileBtn, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Browse Depth .onnx File...");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Browse Model...");
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kBackend, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Compute Backend");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Auto (CUDA -> WebGPU -> CPU)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Prefer CUDA (NVIDIA)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Prefer WebGPU (Vulkan)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "CPU Only");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Acceleration");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Auto");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "CUDA (NVIDIA)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "WebGPU (Vulkan)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "CPU");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kDepthQuality, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Depth Resolution");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Depth Quality");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Fast (364px)");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Balanced (504px)");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "High (644px)");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 1);
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kFrameStride, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "AI Frame Stride (Speed)");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Frame Stride");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Every Frame");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Every 2nd Frame (2x Faster)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Every 3rd Frame (3x Faster)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Every 2nd (2x)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Every 3rd (3x)");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    gSuites.setParent(p, kGrpAI);
 
-    gSuites.defineBool(pSet, kUseDiskCache, "Persistent Disk Cache (~/.cache/kinema)",
-                       "Share and persist compressed depth maps across sessions", 0);
-    defineBakeParams(gSuites, pSet, "3D Depth");
-    gSuites.defineDouble(pSet, kEdgeSnap, "Guided Edge Snap", "Snap depth boundaries to crisp video edges", 0.65, 0.0, 1.0, 0.0, 1.0, false);
-    gSuites.defineDouble(pSet, kTemporal, "Temporal Smooth", "Smooth frame-to-frame depth flicker", 0.35, 0.0, 1.0, 0.0, 1.0, false);
-    gSuites.defineBool(pSet, kSkyToFar, "Push Sky To Far", "Keep sky at infinity depth", 1);
-    gSuites.defineBool(pSet, kFlipY, "Vertical Flip Fix (Host Y)", "Enabled for bottom-up OpenFX hosts", 1);
+    gSuites.defineBool(pSet, kUseDiskCache, "Disk Cache", "Persist compressed depth maps to ~/.cache/kinema", 0, kGrpAI);
+    gSuites.defineDouble(pSet, kEdgeSnap, "Edge Snap", "Snap depth boundaries to crisp video edges", 0.65, 0.0, 1.0, 0.0, 1.0, false, kGrpAI);
+    gSuites.defineDouble(pSet, kTemporal, "Temporal", "Smooth frame-to-frame depth flicker", 0.35, 0.0, 1.0, 0.0, 1.0, false, kGrpAI);
+    gSuites.defineBool(pSet, kSkyToFar, "Sky Far", "Keep sky at infinity depth", 1, kGrpAI);
+    gSuites.defineBool(pSet, kFlipY, "Flip Y", "Enabled for bottom-up OpenFX hosts (Lightworks)", 1, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeString, kStatus, &p);
     gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Status");

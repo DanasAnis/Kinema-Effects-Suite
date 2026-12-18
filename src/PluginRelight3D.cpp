@@ -105,93 +105,109 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff) {
     gSuites.effect->getParamSet(eff, &pSet);
     OfxPropertySetHandle p = nullptr;
 
+    constexpr const char* kGrpPoint   = "grpPointLight";
+    constexpr const char* kGrpNormals = "grpNormals";
+    constexpr const char* kGrpAI      = "grpAICache";
+
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kLightType, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "3D Light Type");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Directional (Key / Sun)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Point Light (3D X/Y/Z)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Rim / Backlight (Edge Wrap)");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Light Type");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Directional (Key)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "3D Point Light");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Rim / Backlight");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
 
-    gSuites.defineDouble(pSet, kAzimuth,   "Light Direction (Azimuth)", "Horizontal angle (-180..180 deg)", -45.0, -180.0, 180.0, -180.0, 180.0, true);
-    gSuites.defineDouble(pSet, kElevation, "Light Height (Elevation)",  "Vertical angle (-85..85 deg)", 30.0, -85.0, 85.0, -85.0, 85.0, true);
+    gSuites.defineDouble(pSet, kAzimuth,      "Azimuth",   "Horizontal light angle (-180..180 deg)", -45.0, -180.0, 180.0, -180.0, 180.0, true);
+    gSuites.defineDouble(pSet, kElevation,    "Elevation", "Vertical light angle (-85..85 deg)", 30.0, -85.0, 85.0, -85.0, 85.0, true);
+    gSuites.defineDouble(pSet, kIntensity,    "Intensity", "Strength of added 3D illumination", 0.85, 0.0, 3.0, 0.0, 2.0, true);
+    gSuites.defineRGB(pSet, kLightColor,      "Color",     "Color temperature of virtual light", 1.0, 0.93, 0.82);
+    gSuites.defineDouble(pSet, kWrapSoft,     "Wrap",      "Higher wraps light softly around faces like a softbox", 0.55, 0.0, 1.0, 0.0, 1.0, true);
+    gSuites.defineDouble(pSet, kSpecular,     "Specular",  "Subtle glossy highlight reflection", 0.18, 0.0, 1.0, 0.0, 1.0, true);
+    gSuites.defineDouble(pSet, kShadowDarken, "Shadow",    "Deepen unlit side for sculpted contrast", 0.35, 0.0, 0.90, 0.0, 0.85, true);
+    gSuites.defineDouble(pSet, kMasterMix,    "Mix",       "Blend original vs relit", 1.0, 0.0, 1.0, 0.0, 1.0, true);
 
+    gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kViewMode, &p);
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "View");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Final Relit");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Light Only");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "3D Normals");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "3D Depth Map");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 4, "Split Before / After");
+    gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+
+    gSuites.defineGroup(pSet, kGrpPoint, "3D Point Position", false, "3D X/Y/Z coordinates & falloff (used in 3D Point Light mode)");
     gSuites.param->paramDefine(pSet, kOfxParamTypeDouble2D, kLightPos, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Point Light X / Y");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Point X / Y");
     gSuites.prop->propSetString(p, kOfxParamPropDoubleType, 0, kOfxParamDoubleTypeXYAbsolute);
     gSuites.prop->propSetString(p, kOfxParamPropDefaultCoordinateSystem, 0, kOfxParamCoordinatesNormalised);
     gSuites.prop->propSetDouble(p, kOfxParamPropDefault, 0, 0.25);
     gSuites.prop->propSetDouble(p, kOfxParamPropDefault, 1, 0.75);
     gSuites.prop->propSetInt(p, kOfxParamPropAnimates, 0, 1);
+    gSuites.setParent(p, kGrpPoint);
 
-    gSuites.defineDouble(pSet, kLightZ,       "Point Light Depth (Z)", "0=near camera, 1=far background", 0.20, -0.30, 1.20, 0.0, 1.0, true);
-    gSuites.defineDouble(pSet, kPointFalloff, "Point Falloff", "Distance falloff for Point Light", 1.5, 0.2, 5.0, 0.2, 4.0, true);
+    gSuites.defineDouble(pSet, kLightZ,       "Depth Z", "0 = near camera, 1 = far background", 0.20, -0.30, 1.20, 0.0, 1.0, true, kGrpPoint);
+    gSuites.defineDouble(pSet, kPointFalloff, "Falloff", "Distance attenuation for Point Light", 1.5, 0.2, 5.0, 0.2, 4.0, true, kGrpPoint);
 
-    gSuites.defineDouble(pSet, kIntensity,    "Light Intensity", "Strength of added 3D illumination", 0.85, 0.0, 3.0, 0.0, 2.0, true);
-    gSuites.defineRGB(pSet, kLightColor,      "Light Color", "Color temperature of virtual light", 1.0, 0.93, 0.82);
-    gSuites.defineDouble(pSet, kWrapSoft,     "Surface Wrap Softness", "Higher wraps light softly around faces like a softbox", 0.55, 0.0, 1.0, 0.0, 1.0, true);
-    gSuites.defineDouble(pSet, kSpecular,     "Specular Sheen", "Subtle glossy highlight reflection", 0.18, 0.0, 1.0, 0.0, 1.0, true);
-    gSuites.defineDouble(pSet, kShadowDarken, "Shadow Side Darken", "Deepen unlit side for sculpted contrast", 0.35, 0.0, 0.90, 0.0, 0.85, true);
-    gSuites.defineDouble(pSet, kNormalStr,    "3D Relief Strength", "Depth gradient steepness", 2.2, 0.3, 6.0, 0.5, 4.5, false);
-    gSuites.defineDouble(pSet, kNormalSmooth, "Surface Smoothness (px)", "Smooth depth before computing normals", 4.0, 0.0, 16.0, 0.0, 12.0, false);
-    gSuites.defineDouble(pSet, kMasterMix,    "Master Mix", "Blend original vs relit", 1.0, 0.0, 1.0, 0.0, 1.0, true);
+    gSuites.defineGroup(pSet, kGrpNormals, "Surface Normals", false, "Depth relief steepness & normal smoothing");
+    gSuites.defineDouble(pSet, kNormalStr,    "3D Relief",  "Depth gradient steepness", 2.2, 0.3, 6.0, 0.5, 4.5, false, kGrpNormals);
+    gSuites.defineDouble(pSet, kNormalSmooth, "Smoothness", "Smooth depth before computing normals (px)", 4.0, 0.0, 16.0, 0.0, 12.0, false, kGrpNormals);
 
-    gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kViewMode, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "View Mode");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Final 3D Relit");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Light Contribution Only");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "3D Surface Normals (RGB)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "3D Depth Map");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 4, "Split Before / After");
-    gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    defineBakeParams(gSuites, pSet, "3D Depth");
 
+    gSuites.defineGroup(pSet, kGrpAI, "AI & Cache", false, "Model folder, GPU backend, depth quality & cache settings");
     const std::string defDir = KinemaCore::defaultModelsDir();
     gSuites.param->paramDefine(pSet, kOfxParamTypeString, kModelsDir, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Models Folder");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Models");
     gSuites.prop->propSetString(p, kOfxParamPropDefault, 0, defDir.c_str());
     gSuites.prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsDirectoryPath);
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypePushButton, kBrowseDirBtn, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Browse Models Folder...");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Browse Models...");
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeString, kCustomFile, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Custom Depth .onnx (Optional)");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Custom Model");
     gSuites.prop->propSetString(p, kOfxParamPropDefault, 0, "");
     gSuites.prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsFilePath);
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypePushButton, kBrowseFileBtn, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Browse Depth .onnx File...");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Browse Model...");
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kBackend, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Compute Backend");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Auto (CUDA -> WebGPU -> CPU)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Prefer CUDA (NVIDIA)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Prefer WebGPU (Vulkan)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "CPU Only");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Acceleration");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Auto");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "CUDA (NVIDIA)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "WebGPU (Vulkan)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "CPU");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kDepthQuality, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Depth Resolution");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Depth Quality");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Fast (364px)");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Balanced (504px)");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "High (644px)");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 1);
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kFrameStride, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "AI Frame Stride (Speed)");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Frame Stride");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Every Frame");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Every 2nd Frame (2x Faster)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Every 3rd Frame (3x Faster)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Every 2nd (2x)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Every 3rd (3x)");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    gSuites.setParent(p, kGrpAI);
 
-    gSuites.defineBool(pSet, kUseDiskCache, "Persistent Disk Cache (~/.cache/kinema)", "Cache depth maps to disk", 0);
-    defineBakeParams(gSuites, pSet, "3D Depth");
-    gSuites.defineDouble(pSet, kEdgeSnap, "Guided Edge Snap", "Snap depth to video edges", 0.65, 0.0, 1.0, 0.0, 1.0, false);
-    gSuites.defineDouble(pSet, kTemporal, "Temporal Smooth", "Smooth frame-to-frame depth", 0.40, 0.0, 1.0, 0.0, 1.0, false);
-    gSuites.defineBool(pSet, kFlipY, "Vertical Flip Fix (Host Y)", "Enabled for bottom-up OpenFX hosts", 1);
+    gSuites.defineBool(pSet, kUseDiskCache, "Disk Cache", "Cache depth maps to ~/.cache/kinema", 0, kGrpAI);
+    gSuites.defineDouble(pSet, kEdgeSnap, "Edge Snap", "Snap depth to video edges", 0.65, 0.0, 1.0, 0.0, 1.0, false, kGrpAI);
+    gSuites.defineDouble(pSet, kTemporal, "Temporal", "Smooth frame-to-frame depth", 0.40, 0.0, 1.0, 0.0, 1.0, false, kGrpAI);
+    gSuites.defineBool(pSet, kFlipY, "Flip Y", "Enabled for bottom-up OpenFX hosts (Lightworks)", 1, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeString, kStatus, &p);
     gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Status");
-    gSuites.prop->propSetString(p, kOfxParamPropDefault, 0, defDir.empty() ? "Click Browse Models Folder..." : "Ready");
+    gSuites.prop->propSetString(p, kOfxParamPropDefault, 0, defDir.empty() ? "Select Models folder in AI & Cache" : "Ready");
     gSuites.prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsSingleLine);
     gSuites.prop->propSetInt(p, kOfxParamPropEnabled, 0, 0);
     gSuites.prop->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 0);

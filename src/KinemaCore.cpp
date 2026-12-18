@@ -723,31 +723,45 @@ bool KinemaCore::runSessionLocked(LoadedSession& s, const cv::Mat& rgb32f, const
     std::vector<uint16_t> bufF16;
     OrtValue* inTensor = nullptr;
 
+    const float invStd0 = 1.0f / kImageNetStd[0];
+    const float invStd1 = 1.0f / kImageNetStd[1];
+    const float invStd2 = 1.0f / kImageNetStd[2];
+
     if (s.inputElemType == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
         bufF16.resize(3 * plane);
-        for (int y = 0; y < inH; ++y) {
-            const cv::Vec3f* row = prepared.ptr<cv::Vec3f>(y);
-            const size_t off = static_cast<size_t>(y) * inW;
-            for (int x = 0; x < inW; ++x) {
-                bufF16[0 * plane + off + x] = floatToHalf((row[x][0] - kImageNetMean[0]) / kImageNetStd[0]);
-                bufF16[1 * plane + off + x] = floatToHalf((row[x][1] - kImageNetMean[1]) / kImageNetStd[1]);
-                bufF16[2 * plane + off + x] = floatToHalf((row[x][2] - kImageNetMean[2]) / kImageNetStd[2]);
+        cv::parallel_for_(cv::Range(0, inH), [&](const cv::Range& range) {
+            for (int y = range.start; y < range.end; ++y) {
+                const cv::Vec3f* row = prepared.ptr<cv::Vec3f>(y);
+                const size_t off = static_cast<size_t>(y) * inW;
+                uint16_t* p0 = bufF16.data() + 0 * plane + off;
+                uint16_t* p1 = bufF16.data() + 1 * plane + off;
+                uint16_t* p2 = bufF16.data() + 2 * plane + off;
+                for (int x = 0; x < inW; ++x) {
+                    p0[x] = floatToHalf((row[x][0] - kImageNetMean[0]) * invStd0);
+                    p1[x] = floatToHalf((row[x][1] - kImageNetMean[1]) * invStd1);
+                    p2[x] = floatToHalf((row[x][2] - kImageNetMean[2]) * invStd2);
+                }
             }
-        }
+        });
         if (!checkOrt(api_, api_.CreateTensorWithDataAsOrtValue(
                 cpuMemInfo_, bufF16.data(), bufF16.size() * sizeof(uint16_t),
                 shape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, &inTensor), outErr)) return false;
     } else {
         bufF32.resize(3 * plane);
-        for (int y = 0; y < inH; ++y) {
-            const cv::Vec3f* row = prepared.ptr<cv::Vec3f>(y);
-            const size_t off = static_cast<size_t>(y) * inW;
-            for (int x = 0; x < inW; ++x) {
-                bufF32[0 * plane + off + x] = (row[x][0] - kImageNetMean[0]) / kImageNetStd[0];
-                bufF32[1 * plane + off + x] = (row[x][1] - kImageNetMean[1]) / kImageNetStd[1];
-                bufF32[2 * plane + off + x] = (row[x][2] - kImageNetMean[2]) / kImageNetStd[2];
+        cv::parallel_for_(cv::Range(0, inH), [&](const cv::Range& range) {
+            for (int y = range.start; y < range.end; ++y) {
+                const cv::Vec3f* row = prepared.ptr<cv::Vec3f>(y);
+                const size_t off = static_cast<size_t>(y) * inW;
+                float* p0 = bufF32.data() + 0 * plane + off;
+                float* p1 = bufF32.data() + 1 * plane + off;
+                float* p2 = bufF32.data() + 2 * plane + off;
+                for (int x = 0; x < inW; ++x) {
+                    p0[x] = (row[x][0] - kImageNetMean[0]) * invStd0;
+                    p1[x] = (row[x][1] - kImageNetMean[1]) * invStd1;
+                    p2[x] = (row[x][2] - kImageNetMean[2]) * invStd2;
+                }
             }
-        }
+        });
         if (!checkOrt(api_, api_.CreateTensorWithDataAsOrtValue(
                 cpuMemInfo_, bufF32.data(), bufF32.size() * sizeof(float),
                 shape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inTensor), outErr)) return false;

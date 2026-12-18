@@ -117,84 +117,101 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff) {
     gSuites.effect->getParamSet(eff, &pSet);
     OfxPropertySetHandle p = nullptr;
 
+    constexpr const char* kGrpSub   = "grpSubject";
+    constexpr const char* kGrpBg    = "grpBackground";
+    constexpr const char* kGrpMatte = "grpMatte";
+    constexpr const char* kGrpAI    = "grpAICache";
+
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kMaskSource, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Subject Detection");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "AI People (EoMT-S - Fastest)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "AI Subject (BiRefNet - Crisp Edges)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "AI 3D Depth (Near = Subject)");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Detection");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "AI People (EoMT-S)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "AI Subject (BiRefNet)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "AI 3D Depth (Near)");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 2);
 
-    // Subtle, organic cinematic defaults (pair with host color grading)
-    gSuites.defineDouble(pSet, kSubExposure, "Subject Exposure (EV)", "Lift/brighten subject", 0.12, -2.0, 2.0, -1.5, 1.5, true);
-    gSuites.defineDouble(pSet, kSubContrast, "Subject Contrast", "Contrast punch on subject", 1.04, 0.5, 1.8, 0.7, 1.5, true);
-    gSuites.defineDouble(pSet, kSubClarity,  "Subject Clarity", "Subtle micro-contrast detail pop", 0.15, 0.0, 1.0, 0.0, 1.0, true);
-    gSuites.defineDouble(pSet, kSubTemp,     "Subject Warmth", "Negative=cooler, Positive=warmer skin/subject", 0.05, -1.0, 1.0, -0.8, 0.8, true);
-    gSuites.defineDouble(pSet, kSubSat,      "Subject Saturation", "Color richness on subject", 1.04, 0.0, 2.0, 0.5, 1.6, true);
-
-    // Background separation
-    gSuites.defineDouble(pSet, kBgExposure,  "Background Exposure (EV)", "Darken background to accentuate subject", -0.45, -3.0, 2.0, -2.5, 1.0, true);
-    gSuites.defineDouble(pSet, kBgTemp,      "Background Temperature", "Negative=cooler cinematic blue/teal background", -0.20, -1.0, 1.0, -1.0, 1.0, true);
-    gSuites.defineDouble(pSet, kBgTint,      "Background Tint", "Negative=green, Positive=magenta", 0.0, -1.0, 1.0, -1.0, 1.0, true);
-    gSuites.defineDouble(pSet, kBgSat,       "Background Saturation", "Lower saturation makes subject pop", 0.84, 0.0, 2.0, 0.0, 1.5, true);
-    gSuites.defineDouble(pSet, kBgContrast,  "Background Contrast", "Soften harsh background contrast", 0.92, 0.4, 1.8, 0.5, 1.4, true);
-    gSuites.defineDouble(pSet, kBgSoften,    "Background Soften (px)", "Subtle background softening", 1.0, 0.0, 24.0, 0.0, 16.0, true);
-    gSuites.defineDouble(pSet, kBgAtmo,      "Background Atmosphere", "Subtle cool haze veil on background", 0.08, 0.0, 0.70, 0.0, 0.50, true);
-    gSuites.defineRGB(pSet, kBgAtmoColor,    "Atmosphere Tint", "Tint color for subtle background veil", 0.60, 0.74, 0.90);
-
-    // Matte tuning
-    gSuites.defineDouble(pSet, kDepthCutoff, "Depth Mode Split (0=Near, 1=Far)", "Used when Subject Detection = AI 3D Depth", 0.45, 0.05, 0.95, 0.1, 0.9, true);
-    gSuites.defineDouble(pSet, kEdgeSnap,    "Guided Edge Snap", "Snap subject edge to crisp video pixels", 0.65, 0.0, 1.0, 0.0, 1.0, false);
-    gSuites.defineDouble(pSet, kChoke,       "Edge Choke / Grow (px)", "Shrink (<0) or expand (>0) subject matte", 0.0, -15.0, 15.0, -8.0, 8.0, true);
-    gSuites.defineDouble(pSet, kFeather,     "Edge Feather (px)", "Soft blend transition between subject & bg", 5.0, 0.0, 30.0, 0.0, 18.0, true);
-    gSuites.defineDouble(pSet, kTemporal,    "Temporal Smooth", "Reduce frame-to-frame edge flicker", 0.35, 0.0, 1.0, 0.0, 1.0, false);
-    gSuites.defineDouble(pSet, kMasterMix,   "Master Mix", "Blend original vs accentuated result", 1.0, 0.0, 1.0, 0.0, 1.0, true);
+    gSuites.defineDouble(pSet, kMasterMix, "Mix", "Blend original vs accentuated result", 1.0, 0.0, 1.0, 0.0, 1.0, true);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kViewMode, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "View Mode");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Final Accentuated");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "View");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Final");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Subject Matte");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Split Before / After");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
 
+    // Subject
+    gSuites.defineGroup(pSet, kGrpSub, "Subject", true, "Subtle lift, clarity & warmth on foreground subject");
+    gSuites.defineDouble(pSet, kSubExposure, "Exposure",   "Lift/brighten subject (EV)", 0.12, -2.0, 2.0, -1.5, 1.5, true, kGrpSub);
+    gSuites.defineDouble(pSet, kSubContrast, "Contrast",   "Contrast punch on subject", 1.04, 0.5, 1.8, 0.7, 1.5, true, kGrpSub);
+    gSuites.defineDouble(pSet, kSubClarity,  "Clarity",    "Subtle micro-contrast detail pop", 0.15, 0.0, 1.0, 0.0, 1.0, true, kGrpSub);
+    gSuites.defineDouble(pSet, kSubTemp,     "Warmth",     "Negative = cooler, Positive = warmer skin/subject", 0.05, -1.0, 1.0, -0.8, 0.8, true, kGrpSub);
+    gSuites.defineDouble(pSet, kSubSat,      "Saturation", "Color richness on subject", 1.04, 0.0, 2.0, 0.5, 1.6, true, kGrpSub);
+
+    // Background
+    gSuites.defineGroup(pSet, kGrpBg, "Background", true, "Darken, cool, desaturate & soften background for natural figure-ground pop");
+    gSuites.defineDouble(pSet, kBgExposure,  "Exposure",   "Darken background (EV)", -0.45, -3.0, 2.0, -2.5, 1.0, true, kGrpBg);
+    gSuites.defineDouble(pSet, kBgTemp,      "Temp",       "Negative = cooler blue/teal background", -0.20, -1.0, 1.0, -1.0, 1.0, true, kGrpBg);
+    gSuites.defineDouble(pSet, kBgTint,      "Tint",       "Negative = green, Positive = magenta", 0.0, -1.0, 1.0, -1.0, 1.0, true, kGrpBg);
+    gSuites.defineDouble(pSet, kBgSat,       "Saturation", "Lower saturation makes subject pop", 0.84, 0.0, 2.0, 0.0, 1.5, true, kGrpBg);
+    gSuites.defineDouble(pSet, kBgContrast,  "Contrast",   "Soften harsh background contrast", 0.92, 0.4, 1.8, 0.5, 1.4, true, kGrpBg);
+    gSuites.defineDouble(pSet, kBgSoften,    "Soften",     "Subtle background softening (px)", 1.0, 0.0, 24.0, 0.0, 16.0, true, kGrpBg);
+    gSuites.defineDouble(pSet, kBgAtmo,      "Haze",       "Subtle atmospheric separation veil on background", 0.08, 0.0, 0.70, 0.0, 0.50, true, kGrpBg);
+    gSuites.defineRGB(pSet, kBgAtmoColor,    "Haze Tint",  "Tint color for subtle background veil", 0.60, 0.74, 0.90, kGrpBg);
+
+    // Matte tuning
+    gSuites.defineGroup(pSet, kGrpMatte, "Matte", false, "Depth split, edge snapping, choke, feather & temporal smoothing");
+    gSuites.defineDouble(pSet, kDepthCutoff, "Depth Split", "0 = Near, 1 = Far (used when Detection = AI 3D Depth)", 0.45, 0.05, 0.95, 0.1, 0.9, true, kGrpMatte);
+    gSuites.defineDouble(pSet, kEdgeSnap,    "Edge Snap",   "Snap subject edge to crisp video pixels", 0.65, 0.0, 1.0, 0.0, 1.0, false, kGrpMatte);
+    gSuites.defineDouble(pSet, kChoke,       "Choke",       "Shrink (<0) or expand (>0) subject matte (px)", 0.0, -15.0, 15.0, -8.0, 8.0, true, kGrpMatte);
+    gSuites.defineDouble(pSet, kFeather,     "Feather",     "Soft blend transition between subject & bg (px)", 5.0, 0.0, 30.0, 0.0, 18.0, true, kGrpMatte);
+    gSuites.defineDouble(pSet, kTemporal,    "Temporal",    "Reduce frame-to-frame edge flicker", 0.35, 0.0, 1.0, 0.0, 1.0, false, kGrpMatte);
+
+    defineBakeParams(gSuites, pSet, "Subject Mask");
+
+    gSuites.defineGroup(pSet, kGrpAI, "AI & Cache", false, "Model folder, GPU backend, frame stride & cache settings");
     const std::string defDir = KinemaCore::defaultModelsDir();
     gSuites.param->paramDefine(pSet, kOfxParamTypeString, kModelsDir, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Models Folder");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Models");
     gSuites.prop->propSetString(p, kOfxParamPropDefault, 0, defDir.c_str());
     gSuites.prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsDirectoryPath);
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypePushButton, kBrowseDirBtn, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Browse Models Folder...");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Browse Models...");
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeString, kCustomFile, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Custom .onnx (Optional)");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Custom Model");
     gSuites.prop->propSetString(p, kOfxParamPropDefault, 0, "");
     gSuites.prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsFilePath);
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypePushButton, kBrowseFileBtn, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Browse .onnx File...");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Browse Model...");
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kBackend, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Compute Backend");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Auto (CUDA -> WebGPU -> CPU)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Prefer CUDA (NVIDIA)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Prefer WebGPU (Vulkan)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "CPU Only");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Acceleration");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Auto");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "CUDA (NVIDIA)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "WebGPU (Vulkan)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "CPU");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kFrameStride, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "AI Frame Stride (Speed)");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Frame Stride");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Every Frame");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Every 2nd Frame (2x Faster)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Every 3rd Frame (3x Faster)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Every 2nd (2x)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Every 3rd (3x)");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    gSuites.setParent(p, kGrpAI);
 
-    gSuites.defineBool(pSet, kUseDiskCache, "Persistent Disk Cache (~/.cache/kinema)", "Cache AI mattes to disk", 0);
-    defineBakeParams(gSuites, pSet, "Subject Mask");
-    gSuites.defineBool(pSet, kFlipY, "Vertical Flip Fix (Host Y)", "Enabled for bottom-up OpenFX hosts", 1);
+    gSuites.defineBool(pSet, kUseDiskCache, "Disk Cache", "Cache AI mattes to ~/.cache/kinema", 0, kGrpAI);
+    gSuites.defineBool(pSet, kFlipY, "Flip Y", "Enabled for bottom-up OpenFX hosts (Lightworks)", 1, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeString, kStatus, &p);
     gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Status");
-    gSuites.prop->propSetString(p, kOfxParamPropDefault, 0, defDir.empty() ? "Click Browse Models Folder..." : "Ready");
+    gSuites.prop->propSetString(p, kOfxParamPropDefault, 0, defDir.empty() ? "Select Models folder in AI & Cache" : "Ready");
     gSuites.prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsSingleLine);
     gSuites.prop->propSetInt(p, kOfxParamPropEnabled, 0, 0);
     gSuites.prop->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 0);

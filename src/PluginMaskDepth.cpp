@@ -108,108 +108,120 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff) {
     gSuites.effect->getParamSet(eff, &pSet);
     OfxPropertySetHandle p = nullptr;
 
+    constexpr const char* kGrpMatte = "grpMatte";
+    constexpr const char* kGrpAI    = "grpAICache";
+
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kMode, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "AI Mask Mode");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Subject Cutout (BiRefNet / RMBG)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "3D Depth Map (Depth Anything 3)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "People / Sky / Object (EoMT-S Panoptic)");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Mode");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Subject (BiRefNet)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "3D Depth (DA3)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Panoptic (EoMT-S)");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 1);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kPanopticTarget, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Panoptic Category");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Category");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "People");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Sky");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "All Foreground Objects");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Foreground Objects");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "Vehicles");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 4, "Animals");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 5, "Foliage & Nature");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 6, "Background / Walls / Stuff");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 6, "Background Stuff");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kOutputMode, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Output Mode");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "RGBA Cutout (Premultiplied)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "RGBA Cutout (Straight Alpha)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "B&W Matte (For Masked Blend)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "Overlay Preview (Red Tint)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 4, "Original (Pass-Through)");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Output");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "RGBA Premultiplied");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "RGBA Straight");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "B&W Matte");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "Red Overlay");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 4, "Pass-Through");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 2);
 
-    // Model Folder & File Picker
+    // Matte Refinement
+    gSuites.defineGroup(pSet, kGrpMatte, "Matte", true, "Cutoff, gamma, edge snapping, choke, feather & temporal smoothing");
+    gSuites.defineDouble(pSet, kNearCut,  "Near Cut",  "Values below become black", 0.0, 0.0, 0.98, 0.0, 1.0, true, kGrpMatte);
+    gSuites.defineDouble(pSet, kFarCut,   "Far Cut",   "Values above become white", 1.0, 0.02, 1.0, 0.0, 1.0, true, kGrpMatte);
+    gSuites.defineDouble(pSet, kGamma,    "Gamma",     "Midtone falloff curve", 1.0, 0.2, 4.0, 0.25, 3.0, true, kGrpMatte);
+    gSuites.defineDouble(pSet, kEdgeSnap, "Edge Snap", "Fast guided filter snapping matte edges to full-res video", 0.60, 0.0, 1.0, 0.0, 1.0, false, kGrpMatte);
+    gSuites.defineDouble(pSet, kChoke,    "Choke",     "Shrink (<0) or grow (>0) matte in pixels", 0.0, -20.0, 20.0, -10.0, 10.0, true, kGrpMatte);
+    gSuites.defineDouble(pSet, kFeather,  "Feather",   "Gaussian edge feather in pixels", 0.0, 0.0, 40.0, 0.0, 20.0, true, kGrpMatte);
+    gSuites.defineDouble(pSet, kTemporal, "Temporal",  "Motion-adaptive temporal shimmer reduction", 0.35, 0.0, 1.0, 0.0, 1.0, false, kGrpMatte);
+    gSuites.defineBool(pSet, kSkyToFar,   "Sky Far",   "Blend detected sky to 1.0 in DA3 Depth mode", 1, kGrpMatte);
+    gSuites.defineBool(pSet, kInvert,     "Invert",    "Invert matte black/white", 0, kGrpMatte);
+
+    defineBakeParams(gSuites, pSet, "Mask / Depth");
+
+    // Model Folder, Compute & Cache
+    gSuites.defineGroup(pSet, kGrpAI, "AI & Cache", false, "Model folder, GPU backend, depth quality & cache settings");
     const std::string defDir = KinemaCore::defaultModelsDir();
     gSuites.param->paramDefine(pSet, kOfxParamTypeString, kModelsDir, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Models Folder");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Models");
     gSuites.prop->propSetString(p, kOfxParamPropDefault, 0, defDir.c_str());
     gSuites.prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsDirectoryPath);
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypePushButton, kBrowseDirBtn, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Browse Models Folder...");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Browse Models...");
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeString, kCustomFile, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Custom .onnx File (Optional)");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Custom Model");
     gSuites.prop->propSetString(p, kOfxParamPropDefault, 0, "");
     gSuites.prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsFilePath);
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypePushButton, kBrowseFileBtn, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Browse .onnx File...");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Browse Model...");
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypePushButton, kClearCustomBtn, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Use Auto-Detect From Folder");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Auto-Detect");
+    gSuites.setParent(p, kGrpAI);
 
-    // Performance & Compute
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kBackend, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Compute Backend");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Auto (CUDA -> WebGPU -> CPU)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Prefer CUDA (NVIDIA)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Prefer WebGPU (Vulkan)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "CPU Only");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Acceleration");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Auto");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "CUDA (NVIDIA)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "WebGPU (Vulkan)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "CPU");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kDepthQuality, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Depth Resolution");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Depth Quality");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Fast (364px)");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Balanced (504px)");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "High (644px)");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 1);
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kFrameStride, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "AI Frame Stride (Speed)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Every Frame (Highest Accuracy)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Every 2nd Frame (2x Faster + Guided Snap)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Every 3rd Frame (3x Faster + Guided Snap)");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Frame Stride");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Every Frame");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Every 2nd (2x)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Every 3rd (3x)");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    gSuites.setParent(p, kGrpAI);
 
-    gSuites.defineBool(pSet, kUseDiskCache, "Persistent Disk Cache (~/.cache/kinema)",
-                       "Save compressed 8-bit AI masks to disk so reopening projects is instant", 0);
-
-    defineBakeParams(gSuites, pSet, "Mask / Depth");
+    gSuites.defineBool(pSet, kUseDiskCache, "Disk Cache", "Save compressed 8-bit AI masks to ~/.cache/kinema", 0, kGrpAI);
+    gSuites.defineBool(pSet, kFlipY, "Flip Y", "Enabled for bottom-up OpenFX hosts (Lightworks)", 1, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypePushButton, kVerifyBtn, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Load / Verify Model");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Verify Model");
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypePushButton, kClearCacheBtn, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Clear Shared AI Cache");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Clear Cache");
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeString, kStatus, &p);
     gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Status");
     gSuites.prop->propSetString(p, kOfxParamPropDefault, 0,
-        defDir.empty() ? "Click Browse Models Folder..." : "Ready (shared Kinema AI engine)");
+        defDir.empty() ? "Select Models folder in AI & Cache" : "Ready (shared Kinema AI)");
     gSuites.prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsSingleLine);
     gSuites.prop->propSetInt(p, kOfxParamPropEnabled, 0, 0);
     gSuites.prop->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 0);
-
-    // Matte Refinement
-    gSuites.defineDouble(pSet, kNearCut, "Low / Near Cutoff", "Values below become black", 0.0, 0.0, 0.98, 0.0, 1.0, true);
-    gSuites.defineDouble(pSet, kFarCut, "High / Far Cutoff", "Values above become white", 1.0, 0.02, 1.0, 0.0, 1.0, true);
-    gSuites.defineDouble(pSet, kGamma, "Matte Gamma", "Midtone falloff curve", 1.0, 0.2, 4.0, 0.25, 3.0, true);
-    gSuites.defineDouble(pSet, kEdgeSnap, "Guided Edge Snap", "Snap matte edges to full-res video edges", 0.60, 0.0, 1.0, 0.0, 1.0, false);
-    gSuites.defineDouble(pSet, kChoke, "Edge Choke / Grow (px)", "Shrink (<0) or grow (>0) matte", 0.0, -20.0, 20.0, -10.0, 10.0, true);
-    gSuites.defineDouble(pSet, kFeather, "Edge Feather (px)", "Gaussian edge feather", 0.0, 0.0, 40.0, 0.0, 20.0, true);
-    gSuites.defineDouble(pSet, kTemporal, "Temporal Smooth", "Motion-adaptive temporal shimmer reduction", 0.35, 0.0, 1.0, 0.0, 1.0, false);
-
-    gSuites.defineBool(pSet, kSkyToFar, "Depth: Push Sky To Far", "Blend detected sky to 1.0 in DA3 Depth mode", 1);
-    gSuites.defineBool(pSet, kInvert, "Invert Matte", "Invert matte black/white", 0);
-    gSuites.defineBool(pSet, kFlipY, "Vertical Flip Fix (Host Y)", "Enabled for bottom-up OpenFX hosts", 1);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeInteger, kRefreshRev, &p);
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);

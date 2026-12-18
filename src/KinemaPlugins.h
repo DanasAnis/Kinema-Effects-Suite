@@ -87,9 +87,25 @@ struct HostSuites {
         }
     }
 
+    void defineGroup(OfxParamSetHandle pSet, const char* name, const char* label,
+                     bool openByDefault = false, const char* hint = nullptr) const {
+        OfxPropertySetHandle p = nullptr;
+        param->paramDefine(pSet, kOfxParamTypeGroup, name, &p);
+        prop->propSetString(p, kOfxPropLabel, 0, label);
+        if (hint) prop->propSetString(p, kOfxParamPropHint, 0, hint);
+        prop->propSetInt(p, kOfxParamPropGroupOpen, 0, openByDefault ? 1 : 0);
+    }
+
+    void setParent(OfxPropertySetHandle p, const char* parentGroup) const {
+        if (p && parentGroup && *parentGroup) {
+            prop->propSetString(p, kOfxParamPropParent, 0, parentGroup);
+        }
+    }
+
     void defineDouble(OfxParamSetHandle pSet, const char* name, const char* label, const char* hint,
                       double defVal, double minVal, double maxVal,
-                      double dispMin, double dispMax, bool animates) const {
+                      double dispMin, double dispMax, bool animates,
+                      const char* parentGroup = nullptr) const {
         OfxPropertySetHandle p = nullptr;
         param->paramDefine(pSet, kOfxParamTypeDouble, name, &p);
         prop->propSetString(p, kOfxPropLabel, 0, label);
@@ -100,6 +116,7 @@ struct HostSuites {
         prop->propSetDouble(p, kOfxParamPropDisplayMin, 0, dispMin);
         prop->propSetDouble(p, kOfxParamPropDisplayMax, 0, dispMax);
         prop->propSetInt(p, kOfxParamPropAnimates, 0, animates ? 1 : 0);
+        setParent(p, parentGroup);
     }
 
     void getRGB(OfxParamSetHandle pSet, const char* name, double time, float& r, float& g, float& b) const {
@@ -113,7 +130,7 @@ struct HostSuites {
     }
 
     void defineRGB(OfxParamSetHandle pSet, const char* name, const char* label, const char* hint,
-                   double r, double g, double b) const {
+                   double r, double g, double b, const char* parentGroup = nullptr) const {
         OfxPropertySetHandle p = nullptr;
         param->paramDefine(pSet, kOfxParamTypeRGB, name, &p);
         prop->propSetString(p, kOfxPropLabel, 0, label);
@@ -122,16 +139,31 @@ struct HostSuites {
         prop->propSetDouble(p, kOfxParamPropDefault, 1, g);
         prop->propSetDouble(p, kOfxParamPropDefault, 2, b);
         prop->propSetInt(p, kOfxParamPropAnimates, 0, 1);
+        setParent(p, parentGroup);
     }
 
-    void defineBool(OfxParamSetHandle pSet, const char* name, const char* label, const char* hint, int defVal) const {
+    void defineBool(OfxParamSetHandle pSet, const char* name, const char* label, const char* hint,
+                    int defVal, const char* parentGroup = nullptr) const {
         OfxPropertySetHandle p = nullptr;
         param->paramDefine(pSet, kOfxParamTypeBoolean, name, &p);
         prop->propSetString(p, kOfxPropLabel, 0, label);
         prop->propSetString(p, kOfxParamPropHint, 0, hint);
         prop->propSetInt(p, kOfxParamPropDefault, 0, defVal);
         prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+        setParent(p, parentGroup);
     }
+
+    struct EditBracket {
+        const HostSuites& s;
+        OfxParamSetHandle ps;
+        EditBracket(const HostSuites& suites, OfxParamSetHandle pSet, const char* name)
+            : s(suites), ps(pSet) {
+            if (s.param && s.param->paramEditBegin) s.param->paramEditBegin(ps, name);
+        }
+        ~EditBracket() {
+            if (s.param && s.param->paramEditEnd) s.param->paramEditEnd(ps);
+        }
+    };
 };
 
 OfxPlugin* getMaskDepthPlugin();

@@ -246,67 +246,86 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff) {
     gSuites.effect->getParamSet(eff, &pSet);
     OfxPropertySetHandle p = nullptr;
 
+    constexpr const char* kGrpCorners = "grpChartCorners";
+    constexpr const char* kGrpTune    = "grpFineTune";
+
     // --- Color Space Pipeline ---
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kSourceSpace, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Source Camera Space");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Source");
     gSuites.prop->propSetString(p, kOfxParamPropHint, 0,
         "Select your camera recording profile so Kinema linearizes the 24 chart patches accurately before solving");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Rec.709 / sRGB (Standard)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Rec.709 / sRGB");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Rec.2020 SDR");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "HLG (Rec.2100 BT.2020)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "Linear / RAW (Rec.709)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 4, "Linear / RAW (Rec.2020)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 5, "Sony S-Log3 / S-Gamut3");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 6, "Canon C-Log2 / Cinema");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 7, "Panasonic V-Log / V-Gamut");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 8, "Fujifilm F-Log2 / F-Gamut");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 9, "Universal Log / Flat (Auto-Fit)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "HLG (Rec.2100)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "Linear (Rec.709)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 4, "Linear (Rec.2020)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 5, "Sony S-Log3");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 6, "Canon C-Log2");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 7, "Panasonic V-Log");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 8, "Fujifilm F-Log2");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 9, "Universal Log (Auto)");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kTargetSpace, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Target Output Space");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Target");
     gSuites.prop->propSetString(p, kOfxParamPropHint, 0,
         "Delivery color space. Choose 'Keep Source Log' to match cameras cleanly BEFORE a creative LUT!");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Rec.709 / sRGB Delivery");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Rec.2020 SDR Delivery");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "HLG (Rec.2100 BT.2020 HDR)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "Linear / RAW (Rec.709)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 4, "Keep Source Log (Pre-LUT Match)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Rec.709 / sRGB");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Rec.2020 SDR");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "HLG (HDR)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "Linear (Rec.709)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 4, "Keep Source Log");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kSolveMode, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Color Solver");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Solver");
     gSuites.prop->propSetString(p, kOfxParamPropHint, 0,
         "3x3 Matrix is broadcast/cinema clean and ultra-smooth; 3x6 Root-Polynomial achieves tighter match under tricky mixed LED lighting");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "3x3 Cinema Matrix (Cleanest)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "3x6 Root-Polynomial (Highest Accuracy)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "3x3 Matrix");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "3x6 Root-Poly");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kChartRotation, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Chart Orientation");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Rotation");
     gSuites.prop->propSetString(p, kOfxParamPropHint, 0,
-        "Rotate the 24-patch template if the ColorChecker Classic was held sideways or upside down (Patch 1 = Dark Skin, Patch 19 = White)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Normal (0 deg: Dark Skin Top-Left)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Rotated 90 CW");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Upside Down (180 deg)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "Rotated 90 CCW");
+        "Rotate the 24-patch template if the ColorChecker Classic was held sideways or upside down");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "0 deg");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "90 CW");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "180 deg");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "90 CCW");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
 
     // --- Chart Alignment & Sampling Actions ---
     gSuites.param->paramDefine(pSet, kOfxParamTypePushButton, kAutoDetectBtn, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "1. Auto-Detect ColorChecker");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "1. Auto-Detect");
     gSuites.prop->propSetString(p, kOfxParamPropHint, 0,
         "Automatically locates the 24-patch ColorChecker Classic on the current frame and moves the 4 corner pins");
 
     gSuites.param->paramDefine(pSet, kOfxParamTypePushButton, kCalibrateBtn, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "2. Sample & Calibrate Chart");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "2. Calibrate");
     gSuites.prop->propSetString(p, kOfxParamPropHint, 0,
         "Samples the 24 patches inside the grid and locks the color calibration for the entire clip and exports");
 
     gSuites.param->paramDefine(pSet, kOfxParamTypePushButton, kResetCalibBtn, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Reset Calibration");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Reset");
+
+    gSuites.defineBool(pSet, kShowOverlay, "Grid Overlay",
+                       "Displays the 4x6 perspective patch grid and calibrated swatch comparison. Turn off after verifying calibration", 1);
+    gSuites.defineDouble(pSet, kStrength, "Strength",
+                         "Overall blend between original signal and ColorChecker calibration", 1.0, 0.0, 1.0, 0.0, 1.0, true);
+
+    gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kViewMode, &p);
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "View");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Calibrated");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Split Before / After");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Original + Grid");
+    gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+
+    gSuites.param->paramDefine(pSet, kOfxParamTypePushButton, kExportLutBtn, &p);
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Export .cube...");
 
     // --- 4 Interactive Corner Pins ---
+    gSuites.defineGroup(pSet, kGrpCorners, "Chart Corners", false, "Manual 4-corner perspective alignment pins");
     auto defineCorner = [&](const char* id, const char* label, const char* hint, double dx, double dy) {
         gSuites.param->paramDefine(pSet, kOfxParamTypeDouble2D, id, &p);
         gSuites.prop->propSetString(p, kOfxPropLabel, 0, label);
@@ -316,47 +335,26 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff) {
         gSuites.prop->propSetDouble(p, kOfxParamPropDefault, 0, dx);
         gSuites.prop->propSetDouble(p, kOfxParamPropDefault, 1, dy);
         gSuites.prop->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+        gSuites.setParent(p, kGrpCorners);
     };
-    defineCorner(kCornerTL, "Corner Top-Left (Dark Skin)",    "Place on outer top-left corner of the 24-patch ColorChecker grid",     0.25, 0.72);
-    defineCorner(kCornerTR, "Corner Top-Right (Bluish Green)","Place on outer top-right corner of the 24-patch ColorChecker grid",    0.75, 0.72);
-    defineCorner(kCornerBR, "Corner Bottom-Right (Black)",    "Place on outer bottom-right corner of the 24-patch ColorChecker grid", 0.75, 0.28);
-    defineCorner(kCornerBL, "Corner Bottom-Left (White)",     "Place on outer bottom-left corner of the 24-patch ColorChecker grid",  0.25, 0.28);
-
-    gSuites.defineBool(pSet, kShowOverlay, "Show 24-Patch Grid Overlay",
-                       "Displays the 4x6 perspective patch grid and calibrated swatch comparison. Turn off after verifying calibration", 1);
+    defineCorner(kCornerTL, "Top-Left",     "Outer top-left corner of the 24-patch ColorChecker grid (Dark Skin)",     0.25, 0.72);
+    defineCorner(kCornerTR, "Top-Right",    "Outer top-right corner of the 24-patch ColorChecker grid (Bluish Green)", 0.75, 0.72);
+    defineCorner(kCornerBR, "Bottom-Right", "Outer bottom-right corner of the 24-patch ColorChecker grid (Black)",     0.75, 0.28);
+    defineCorner(kCornerBL, "Bottom-Left",  "Outer bottom-left corner of the 24-patch ColorChecker grid (White)",      0.25, 0.28);
 
     // --- Refinement Controls ---
-    gSuites.defineDouble(pSet, kStrength, "Calibration Strength",
-                         "Overall blend between original signal and ColorChecker calibration", 1.0, 0.0, 1.0, 0.0, 1.0, true);
-    gSuites.defineDouble(pSet, kWbStrength, "White Balance Match",
-                         "Strength of neutral gray-row white balance correction", 1.0, 0.0, 1.0, 0.0, 1.0, true);
-    gSuites.defineDouble(pSet, kExposureMatch, "Auto Exposure Match",
-                         "Matches chart mid-grey reflectance to reference exposure (0 = keep camera exposure)", 1.0, 0.0, 1.0, 0.0, 1.0, true);
-    gSuites.defineDouble(pSet, kExposureTrimEV, "Exposure Trim (EV)",
-                         "Fine scene-linear exposure trim in stops (-3 to +3 EV)", 0.0, -3.0, 3.0, -2.0, 2.0, true);
-    gSuites.defineDouble(pSet, kHighlightRoll, "Highlight Rolloff (Log/HDR -> SDR)",
-                         "Soft filmic highlight knee when converting wide-gamut Log or Linear footage to Rec.709/Rec.2020",
-                         0.50, 0.0, 1.0, 0.0, 1.0, false);
-    gSuites.defineDouble(pSet, kRegularization, "Matrix Smoothness",
-                         "Ridge regularization toward clean neutral matrix (higher = smoother gradients & skin under noisy lighting)",
-                         0.25, 0.0, 1.0, 0.0, 1.0, false);
-
-    gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kViewMode, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "View Mode");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Calibrated Result");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Split Before / After");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Original + Chart Alignment");
-    gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
-
-    gSuites.param->paramDefine(pSet, kOfxParamTypePushButton, kExportLutBtn, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Export .cube 3D LUT (33x33x33)...");
-
-    gSuites.defineBool(pSet, kFlipY, "Vertical Flip Fix (Host Y)", "Enabled for bottom-up OpenFX hosts", 1);
+    gSuites.defineGroup(pSet, kGrpTune, "Fine Tune", false, "White balance, exposure match, roll-off & matrix smoothing");
+    gSuites.defineDouble(pSet, kWbStrength,     "WB Match",   "Strength of neutral gray-row white balance correction", 1.0, 0.0, 1.0, 0.0, 1.0, true, kGrpTune);
+    gSuites.defineDouble(pSet, kExposureMatch,  "Auto Exp",   "Matches chart mid-grey reflectance to reference exposure (0 = keep camera exposure)", 1.0, 0.0, 1.0, 0.0, 1.0, true, kGrpTune);
+    gSuites.defineDouble(pSet, kExposureTrimEV, "Exp Trim",   "Fine scene-linear exposure trim in stops (-3 to +3 EV)", 0.0, -3.0, 3.0, -2.0, 2.0, true, kGrpTune);
+    gSuites.defineDouble(pSet, kHighlightRoll,  "Roll-Off",   "Soft filmic highlight knee when converting Log/HDR to SDR", 0.50, 0.0, 1.0, 0.0, 1.0, false, kGrpTune);
+    gSuites.defineDouble(pSet, kRegularization, "Smoothness", "Ridge regularization toward clean neutral matrix (higher = smoother gradients)", 0.25, 0.0, 1.0, 0.0, 1.0, false, kGrpTune);
+    gSuites.defineBool(pSet, kFlipY,            "Flip Y",     "Enabled for bottom-up OpenFX hosts (Lightworks)", 1, kGrpTune);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeString, kStatus, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Calibration Status");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Status");
     gSuites.prop->propSetString(p, kOfxParamPropDefault, 0,
-        "Align 4 corners (or click Auto-Detect), then click Sample & Calibrate Chart");
+        "Click 1. Auto-Detect (or align corners), then 2. Calibrate");
     gSuites.prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsSingleLine);
     gSuites.prop->propSetInt(p, kOfxParamPropEnabled, 0, 0);
     gSuites.prop->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 0);

@@ -152,98 +152,94 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff, OfxPropertySetHandle inA
     gSuites.effect->getParamSet(eff, &pSet);
     OfxPropertySetHandle p = nullptr;
 
+    constexpr const char* kGrpSkin = "grpSkinTone";
+    constexpr const char* kGrpAI   = "grpAICache";
+
     gSuites.param->paramDefine(pSet, kOfxParamTypeString, kRefPath, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Reference Image File");
-    gSuites.prop->propSetString(p, kOfxParamPropHint, 0, "PNG, JPG, BMP, TGA, or HDR still whose color palette to replicate (or wire the optional Reference clip)");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Reference");
+    gSuites.prop->propSetString(p, kOfxParamPropHint, 0, "PNG, JPG, BMP, TGA, or HDR still whose color palette to replicate (or wire optional Reference clip)");
     gSuites.prop->propSetString(p, kOfxParamPropDefault, 0, "");
     gSuites.prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsFilePath);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypePushButton, kBrowseRefBtn, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Browse Reference Image...");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Browse Ref...");
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kMethod, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Transfer Engine");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Optimal Transport 3D LUT (IDT)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Linear Optimal Transport (MKL)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Split-Tone Palette Zones");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Method");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Optimal Transport (IDT)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Linear Transport (MKL)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Split-Tone Zones");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
 
-    gSuites.defineDouble(pSet, kLumaStrength,   "Tone & Contrast Match", "Match luminance curve and contrast from reference (Oklab L)", 0.75, 0.0, 1.0, 0.0, 1.0, true);
-    gSuites.defineDouble(pSet, kChromaStrength, "Color & Palette Match", "Match color hues and split-toning from reference (Oklab a/b)", 0.85, 0.0, 1.0, 0.0, 1.0, true);
-    gSuites.defineDouble(pSet, kGamutGuard,     "Smoothness / Gamut Guard", "Higher values keep skin & gradients ultra-smooth and prevent extreme overshoot", 0.50, 0.0, 1.0, 0.0, 1.0, false);
+    gSuites.defineDouble(pSet, kLumaStrength,   "Tone Match",   "Match luminance curve and contrast from reference (Oklab L)", 0.75, 0.0, 1.0, 0.0, 1.0, true);
+    gSuites.defineDouble(pSet, kChromaStrength, "Color Match",  "Match color hues and split-toning from reference (Oklab a/b)", 0.85, 0.0, 1.0, 0.0, 1.0, true);
+    gSuites.defineDouble(pSet, kGamutGuard,     "Smoothness",   "Higher values keep skin & gradients ultra-smooth and prevent extreme overshoot", 0.50, 0.0, 1.0, 0.0, 1.0, false);
 
-    gSuites.defineBool(pSet, kLockSource, "Lock Source Stats (Flicker-Free Video)",
+    gSuites.defineBool(pSet, kLockSource, "Lock Source",
                        "Lock the solved 3D LUT to the sampled shot frame so camera motion never causes color flicker", 1);
     gSuites.param->paramDefine(pSet, kOfxParamTypePushButton, kResampleBtn, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Resample Current Frame");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Resample Frame");
 
-    gSuites.defineDouble(pSet, kProtectPeople, "Protect People Skin (AI EoMT-S)",
+    gSuites.defineDouble(pSet, kProtectPeople, "Protect Skin",
                          "Uses Kinema AI People mask when > 0 to keep skin tones natural while grading the scene", 0.0, 0.0, 1.0, 0.0, 1.0, true);
-
-    // Cinema & Print Skin Tone Perfector (works standalone OR combined with Reference Palette Match!)
-    gSuites.defineDouble(pSet, kSkinCorrect, "Skin: Tone Correct (I-Line)",
-                         "Pulls yellow, green, or magenta camera skin casts smoothly onto the ideal cinema/print Skin Line (works with or without a Reference Image)",
-                         0.0, 0.0, 1.0, 0.0, 1.0, true);
-    gSuites.defineDouble(pSet, kSkinWarmRosy, "Skin: Golden <-> Rosy Peach",
-                         "Negative = sunlit golden bronze; Positive = healthy Kodak Portra rosy peach (great for fixing yellow-tinted cameras)",
-                         0.0, -1.0, 1.0, -1.0, 1.0, true);
-    gSuites.defineDouble(pSet, kSkinRichness, "Skin: Richness / Fullness",
-                         "Adjusts skin color depth with subtractive film density (avoids digital neon)",
-                         0.0, -1.0, 1.0, -1.0, 1.0, true);
-    gSuites.defineDouble(pSet, kSkinUniformity, "Skin: De-Blotch Uniformity",
-                         "Gently unifies patchy red/yellow skin tones for clean portrait & cinema print consistency",
-                         0.0, 0.0, 1.0, 0.0, 1.0, true);
-    gSuites.defineDouble(pSet, kSkinLumaLift, "Skin: Face Light Lift",
-                         "Subtle print-style face luminance dodge/burn with soft highlight protection",
-                         0.0, -0.5, 0.5, -0.4, 0.4, true);
-    gSuites.defineBool(pSet, kSkinAiOnly, "Skin: Restrict to AI People Mask",
-                       "Optionally gate Skin Tone Perfector with AI People mask so yellow walls/wood stay untouched", 0);
-
-    gSuites.defineDouble(pSet, kMasterMix, "Master Mix", "Blend original footage vs matched look", 1.0, 0.0, 1.0, 0.0, 1.0, true);
+    gSuites.defineDouble(pSet, kMasterMix, "Mix", "Blend original footage vs matched look", 1.0, 0.0, 1.0, 0.0, 1.0, true);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kViewMode, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "View Mode");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "View");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Matched Result");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Split Before / After");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Result + Reference PiP");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "Result + Palette Swatches");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 4, "Skin Mask Preview");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Reference PiP");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "Palette Swatches");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 4, "Skin Mask");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypePushButton, kExportLutBtn, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Export .cube 3D LUT...");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Export .cube...");
 
+    gSuites.defineGroup(pSet, kGrpSkin, "Skin Tone", false, "Cinema & print skin tone perfector (works with or without a Reference Image)");
+    gSuites.defineDouble(pSet, kSkinCorrect,    "Tone Line",    "Pulls yellow/green/magenta camera skin casts smoothly onto the ideal cinema Skin Line", 0.0, 0.0, 1.0, 0.0, 1.0, true, kGrpSkin);
+    gSuites.defineDouble(pSet, kSkinWarmRosy,   "Gold / Rosy",  "Negative = golden bronze; Positive = healthy Kodak Portra rosy peach", 0.0, -1.0, 1.0, -1.0, 1.0, true, kGrpSkin);
+    gSuites.defineDouble(pSet, kSkinRichness,   "Richness",     "Adjusts skin color depth with subtractive film density (avoids digital neon)", 0.0, -1.0, 1.0, -1.0, 1.0, true, kGrpSkin);
+    gSuites.defineDouble(pSet, kSkinUniformity, "Uniformity",   "Gently unifies patchy red/yellow skin tones for clean portrait consistency", 0.0, 0.0, 1.0, 0.0, 1.0, true, kGrpSkin);
+    gSuites.defineDouble(pSet, kSkinLumaLift,   "Face Lift",    "Subtle print-style face luminance dodge/burn with soft highlight protection", 0.0, -0.5, 0.5, -0.4, 0.4, true, kGrpSkin);
+    gSuites.defineBool(pSet, kSkinAiOnly,       "AI People Only", "Restrict Skin Tone Perfector to AI People mask so yellow walls/wood stay untouched", 0, kGrpSkin);
+
+    gSuites.defineGroup(pSet, kGrpAI, "AI & Cache", false, "AI People mask settings for Skin Protect (unused at 0.0)");
     const std::string defDir = KinemaCore::defaultModelsDir();
     gSuites.param->paramDefine(pSet, kOfxParamTypeString, kModelsDir, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "AI Models Folder (for Skin Protect)");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Models");
     gSuites.prop->propSetString(p, kOfxParamPropDefault, 0, defDir.c_str());
     gSuites.prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsDirectoryPath);
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypePushButton, kBrowseDirBtn, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Browse Models Folder...");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Browse Models...");
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kBackend, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Compute Backend");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Auto (CUDA -> WebGPU -> CPU)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Prefer CUDA (NVIDIA)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Prefer WebGPU (Vulkan)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "CPU Only");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Acceleration");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Auto");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "CUDA (NVIDIA)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "WebGPU (Vulkan)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "CPU");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kFrameStride, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "AI Frame Stride (Skin Protect)");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Frame Stride");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Every Frame");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Every 2nd Frame (2x Faster)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Every 3rd Frame (3x Faster)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Every 2nd (2x)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Every 3rd (3x)");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    gSuites.setParent(p, kGrpAI);
 
-    gSuites.defineBool(pSet, kUseDiskCache, "Persistent Disk Cache (~/.cache/kinema)", "Cache AI masks to disk", 0);
-    gSuites.defineDouble(pSet, kEdgeSnap, "Guided Edge Snap (Skin Protect)", "Snap AI people mask cleanly to video edges", 0.65, 0.0, 1.0, 0.0, 1.0, false);
-    gSuites.defineBool(pSet, kFlipY, "Vertical Flip Fix (Host Y)", "Enabled for bottom-up OpenFX hosts", 1);
+    gSuites.defineBool(pSet, kUseDiskCache, "Disk Cache", "Cache AI masks to ~/.cache/kinema", 0, kGrpAI);
+    gSuites.defineDouble(pSet, kEdgeSnap, "Edge Snap", "Snap AI people mask cleanly to video edges", 0.65, 0.0, 1.0, 0.0, 1.0, false, kGrpAI);
+    gSuites.defineBool(pSet, kFlipY, "Flip Y", "Enabled for bottom-up OpenFX hosts (Lightworks)", 1, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeString, kStatus, &p);
     gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Status");
-    gSuites.prop->propSetString(p, kOfxParamPropDefault, 0, "Click Browse Reference Image... or connect Reference clip");
+    gSuites.prop->propSetString(p, kOfxParamPropDefault, 0, "Click Browse Ref... or connect Reference clip");
     gSuites.prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsSingleLine);
     gSuites.prop->propSetInt(p, kOfxParamPropEnabled, 0, 0);
     gSuites.prop->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 0);

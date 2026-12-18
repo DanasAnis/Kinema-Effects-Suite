@@ -10,10 +10,28 @@ namespace kinema {
 
 namespace {
 
-inline float ignAngle(int x, int y) {
-    float v = std::fmod(0.06711056f * x + 0.00583715f * y, 1.0f);
-    float n = std::fmod(52.9829189f * v, 1.0f);
-    return n * 6.283185307f;
+struct TrigLut256 {
+    float c[256];
+    float s[256];
+    TrigLut256() {
+        for (int i = 0; i < 256; ++i) {
+            float a = static_cast<float>(i) * (6.283185307f / 256.0f);
+            c[i] = std::cos(a);
+            s[i] = std::sin(a);
+        }
+    }
+};
+
+inline void ignCosSin(int x, int y, float& outCos, float& outSin) {
+    static const TrigLut256 kLut;
+    // Branchless Interleaved Gradient Noise without slow std::fmod / cos / sin per pixel
+    float v = 0.06711056f * static_cast<float>(x) + 0.00583715f * static_cast<float>(y);
+    v -= std::floor(v);
+    float n = 52.9829189f * v;
+    n -= std::floor(n);
+    int idx = static_cast<int>(n * 256.0f) & 255;
+    outCos = kLut.c[idx];
+    outSin = kLut.s[idx];
 }
 
 inline cv::Vec3f sampleBilinearRGB(const cv::Mat& img, float x, float y) {
@@ -120,17 +138,21 @@ cv::Mat renderOpticalDOF(const cv::Mat& rgb32f, const cv::Mat& depth32f, const L
 
         // Blend sharp full-res original with upsampled bokeh strictly according to full-res CoC!
         cv::Mat fullCoC = computeSignedCoC(depth32f, p);
-        cv::Mat fgNear(rgb32f.rows, rgb32f.cols, CV_32FC1);
-        cv::parallel_for_(cv::Range(0, rgb32f.rows), [&](const cv::Range& range) {
-            for (int y = range.start; y < range.end; ++y) {
-                const float* c = fullCoC.ptr<float>(y);
-                float* f = fgNear.ptr<float>(y);
-                for (int x = 0; x < rgb32f.cols; ++x) f[x] = (c[x] < 0.0f) ? -c[x] : 0.0f;
-            }
-        });
-        int dr = std::max(1, std::min(12, static_cast<int>(std::lround(p.maxBlurPx * 0.30f))));
+        double minCoC = 0.0;
+        cv::minMaxLoc(fullCoC, &minCoC, nullptr);
         cv::Mat fgDil;
-        cv::dilate(fgNear, fgDil, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(2 * dr + 1, 2 * dr + 1)));
+        if (minCoC < -0.35) {
+            cv::Mat fgNear(rgb32f.rows, rgb32f.cols, CV_32FC1);
+            cv::parallel_for_(cv::Range(0, rgb32f.rows), [&](const cv::Range& range) {
+                for (int y = range.start; y < range.end; ++y) {
+                    const float* c = fullCoC.ptr<float>(y);
+                    float* f = fgNear.ptr<float>(y);
+                    for (int x = 0; x < rgb32f.cols; ++x) f[x] = (c[x] < 0.0f) ? -c[x] : 0.0f;
+                }
+            });
+            int dr = std::max(1, std::min(12, static_cast<int>(std::lround(p.maxBlurPx * 0.30f))));
+            cv::dilate(fgNear, fgDil, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(2 * dr + 1, 2 * dr + 1)));
+        }
 
         cv::Mat out(rgb32f.rows, rgb32f.cols, CV_32FC3);
         cv::parallel_for_(cv::Range(0, rgb32f.rows), [&](const cv::Range& range) {
@@ -138,10 +160,10 @@ cv::Mat renderOpticalDOF(const cv::Mat& rgb32f, const cv::Mat& depth32f, const L
                 const cv::Vec3f* s = rgb32f.ptr<cv::Vec3f>(y);
                 const cv::Vec3f* b = upBokeh.ptr<cv::Vec3f>(y);
                 const float* c = fullCoC.ptr<float>(y);
-                const float* fg = fgDil.ptr<float>(y);
+                const float* fg = fgDil.empty() ? nullptr : fgDil.ptr<float>(y);
                 cv::Vec3f* d = out.ptr<cv::Vec3f>(y);
                 for (int x = 0; x < rgb32f.cols; ++x) {
-                    float r = std::max(std::abs(c[x]), fg[x]);
+                    float r = fg ? std::max(std::abs(c[x]), fg[x]) : std::abs(c[x]);
                     float alpha = std::max(0.0f, std::min(1.0f, (r - 0.6f) / 2.2f));
                     d[x] = s[x] * (1.0f - alpha) + b[x] * alpha;
                 }
@@ -177,19 +199,23 @@ cv::Mat renderOpticalDOF(const cv::Mat& rgb32f, const cv::Mat& depth32f, const L
         }
     });
 
-    // Dilate foreground (near) negative CoC slightly so blurry foreground edges feather softly over sharp backgrounds
-    cv::Mat fgNearMask(h, w, CV_32FC1);
-    cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
-        for (int y = range.start; y < range.end; ++y) {
-            const float* cRow = cocMap.ptr<float>(y);
-            float* fRow = fgNearMask.ptr<float>(y);
-            for (int x = 0; x < w; ++x) fRow[x] = (cRow[x] < 0.0f) ? -cRow[x] : 0.0f;
-        }
-    });
-    int fgDilRad = std::max(1, std::min(14, static_cast<int>(std::lround(p.maxBlurPx * 0.35f))));
+    // Dilate foreground (near) negative CoC only when near-blur actually exists in the frame
+    double minCoC = 0.0;
+    cv::minMaxLoc(cocMap, &minCoC, nullptr);
     cv::Mat fgDilated;
-    cv::dilate(fgNearMask, fgDilated,
-               cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(2 * fgDilRad + 1, 2 * fgDilRad + 1)));
+    if (minCoC < -0.35) {
+        cv::Mat fgNearMask(h, w, CV_32FC1);
+        cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
+            for (int y = range.start; y < range.end; ++y) {
+                const float* cRow = cocMap.ptr<float>(y);
+                float* fRow = fgNearMask.ptr<float>(y);
+                for (int x = 0; x < w; ++x) fRow[x] = (cRow[x] < 0.0f) ? -cRow[x] : 0.0f;
+            }
+        });
+        int fgDilRad = std::max(1, std::min(14, static_cast<int>(std::lround(p.maxBlurPx * 0.35f))));
+        cv::dilate(fgNearMask, fgDilated,
+                   cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(2 * fgDilRad + 1, 2 * fgDilRad + 1)));
+    }
 
     // Precompute Vogel spiral unit-disc sample offsets (uniform area density = true cinema circular bokeh!)
     const int N = std::max(12, std::min(36, p.sampleCount));
@@ -212,13 +238,13 @@ cv::Mat renderOpticalDOF(const cv::Mat& rgb32f, const cv::Mat& depth32f, const L
             const cv::Vec3f* bkRow  = bokehSrc.ptr<cv::Vec3f>(y);
             const float* dRow       = depth32f.ptr<float>(y);
             const float* cRow       = cocMap.ptr<float>(y);
-            const float* fgRow      = fgDilated.ptr<float>(y);
+            const float* fgRow      = fgDilated.empty() ? nullptr : fgDilated.ptr<float>(y);
             cv::Vec3f* dstRow       = out.ptr<cv::Vec3f>(y);
 
             for (int x = 0; x < w; ++x) {
                 const float cSigned = cRow[x];
                 const float cAbs = std::abs(cSigned);
-                const float fgSpread = fgRow[x];
+                const float fgSpread = fgRow ? fgRow[x] : 0.0f;
                 const float gatherR = std::max(cAbs, fgSpread);
 
                 // Pixel is completely in focus and has no blurry foreground overlapping it -> exact sharp pass-through!
@@ -228,9 +254,8 @@ cv::Mat renderOpticalDOF(const cv::Mat& rgb32f, const cv::Mat& depth32f, const L
                 }
 
                 const float cDepth = dRow[x];
-                const float rotA = ignAngle(x, y);
-                const float rc = std::cos(rotA);
-                const float rs = std::sin(rotA);
+                float rc = 1.0f, rs = 0.0f;
+                ignCosSin(x, y, rc, rs);
 
                 // Center contribution
                 float wCenter = (cAbs < 0.5f) ? 1.5f : 1.0f;
@@ -245,8 +270,8 @@ cv::Mat renderOpticalDOF(const cv::Mat& rgb32f, const cv::Mat& depth32f, const L
                     const float sx = static_cast<float>(x) + ux * dist * anamX;
                     const float sy = static_cast<float>(y) + uy * dist;
 
-                    const int ix = std::max(0, std::min(w - 1, static_cast<int>(std::lround(sx))));
-                    const int iy = std::max(0, std::min(h - 1, static_cast<int>(std::lround(sy))));
+                    const int ix = std::max(0, std::min(w - 1, static_cast<int>(sx + 0.5f)));
+                    const int iy = std::max(0, std::min(h - 1, static_cast<int>(sy + 0.5f)));
 
                     const float sSigned = cocMap.ptr<float>(iy)[ix];
                     const float sAbs = std::abs(sSigned);

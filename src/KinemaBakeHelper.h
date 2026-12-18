@@ -205,39 +205,50 @@ private:
 };
 
 inline void defineBakeParams(const HostSuites& suites, OfxParamSetHandle pSet, const char* labelSuffix = "Mask / Depth") {
+    constexpr const char* kGrpBake = "grpBakeAI";
+    suites.defineGroup(pSet, kGrpBake, "Bake AI Pass", false,
+                       "Pre-render AI depth/masks to disk once, then turn AI off for instant real-time playback");
+
     OfxPropertySetHandle p = nullptr;
     const std::string defBake = KinemaCore::defaultBakeDir();
 
-    suites.param->paramDefine(pSet, kOfxParamTypeString, bake_params::kBakeBaseDir, &p);
-    suites.prop->propSetString(p, kOfxPropLabel, 0, "Bake Storage Folder");
-    suites.prop->propSetString(p, kOfxParamPropHint, 0,
-        "Dedicated folder where baked AI masks / 3D depth sequences are saved for instant zero-AI playback");
-    suites.prop->propSetString(p, kOfxParamPropDefault, 0, defBake.c_str());
-    suites.prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsDirectoryPath);
-
-    suites.param->paramDefine(pSet, kOfxParamTypePushButton, bake_params::kBrowseBakeDirBtn, &p);
-    suites.prop->propSetString(p, kOfxPropLabel, 0, "Browse Bake Folder...");
-
-    std::string bakeLabel = std::string("Bake AI ") + labelSuffix + " (Turn AI Off)";
+    std::string bakeLabel = std::string("Bake ") + labelSuffix;
     suites.param->paramDefine(pSet, kOfxParamTypePushButton, bake_params::kBakeMaskBtn, &p);
     suites.prop->propSetString(p, kOfxPropLabel, 0, bakeLabel.c_str());
     suites.prop->propSetString(p, kOfxParamPropHint, 0,
         "Pre-render all frames of this clip to disk, turn off the AI model, and play back smoothly from baked masks");
+    suites.setParent(p, kGrpBake);
 
     suites.param->paramDefine(pSet, kOfxParamTypePushButton, bake_params::kResetBakeBtn, &p);
-    suites.prop->propSetString(p, kOfxPropLabel, 0, "Reset Baked Mask (Turn AI On)");
+    suites.prop->propSetString(p, kOfxPropLabel, 0, "Clear Bake");
     suites.prop->propSetString(p, kOfxParamPropHint, 0,
         "Clear the baked sequence for this clip and immediately re-enable live AI inference");
+    suites.setParent(p, kGrpBake);
 
     suites.param->paramDefine(pSet, kOfxParamTypeString, bake_params::kBakedClipDir, &p);
-    suites.prop->propSetString(p, kOfxPropLabel, 0, "Active Baked Sequence (Empty = Live AI)");
+    suites.prop->propSetString(p, kOfxPropLabel, 0, "Baked Clip");
     suites.prop->propSetString(p, kOfxParamPropHint, 0,
-        "When set, AI model is turned OFF and masks load directly from this folder. Can be shared across Kinema effects.");
+        "Active baked sequence folder (empty = Live AI). Can be shared across Kinema effects on the same clip.");
     suites.prop->propSetString(p, kOfxParamPropDefault, 0, "");
     suites.prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsDirectoryPath);
+    suites.setParent(p, kGrpBake);
 
     suites.param->paramDefine(pSet, kOfxParamTypePushButton, bake_params::kLoadBakeBtn, &p);
-    suites.prop->propSetString(p, kOfxPropLabel, 0, "Load Existing Baked Folder...");
+    suites.prop->propSetString(p, kOfxPropLabel, 0, "Load Bake...");
+    suites.prop->propSetString(p, kOfxParamPropHint, 0, "Reuse an existing baked depth/mask folder");
+    suites.setParent(p, kGrpBake);
+
+    suites.param->paramDefine(pSet, kOfxParamTypeString, bake_params::kBakeBaseDir, &p);
+    suites.prop->propSetString(p, kOfxPropLabel, 0, "Bake Folder");
+    suites.prop->propSetString(p, kOfxParamPropHint, 0,
+        "Storage folder where baked AI masks / 3D depth sequences are saved");
+    suites.prop->propSetString(p, kOfxParamPropDefault, 0, defBake.c_str());
+    suites.prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsDirectoryPath);
+    suites.setParent(p, kGrpBake);
+
+    suites.param->paramDefine(pSet, kOfxParamTypePushButton, bake_params::kBrowseBakeDirBtn, &p);
+    suites.prop->propSetString(p, kOfxPropLabel, 0, "Browse Folder...");
+    suites.setParent(p, kGrpBake);
 }
 
 inline OfxStatus handleGetFramesNeededSingle(const HostSuites& suites,

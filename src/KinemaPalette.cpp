@@ -713,19 +713,20 @@ cv::Mat applyPaletteLut(const cv::Mat& srcRgb32f, const Lut3D& lut,
     const bool hasPplMat  = (!peopleMatte32f.empty() && peopleMatte32f.cols == w && peopleMatte32f.rows == h);
     const bool needPerPixelPpl = (hasPplMat && (pplProt > 0.001f || (skinActive && p.skin.aiPeopleOnly)));
 
-    // Pre-bake Tone/Color/Skin/Mix into a single 17^3 3D LUT when no per-pixel AI people matte is needed!
-    // Keeps playback at ~2ms/frame (500fps!) even with both Palette Match + Skin Tone Perfector active!
+    // Always pre-bake background LUT (pplRaw == 0) so even with AI People Skin Protect active,
+    // ~75-90% of background pixels take the 1-lookup trilinear fast path (zero per-pixel Oklab/pow/cbrt)!
     Lut3D baked = lut;
-    if (!needPerPixelPpl) {
+    {
         const int N = lut.size;
         const float inv = 1.0f / static_cast<float>(N - 1);
+        const bool bakeSkinInBg = (skinActive && (!needPerPixelPpl || !p.skin.aiPeopleOnly));
         for (int b = 0; b < N; ++b) {
             for (int g = 0; g < N; ++g) {
                 for (int r = 0; r < N; ++r) {
                     size_t id = static_cast<size_t>((b * N + g) * N + r);
                     cv::Vec3f orig(r * inv, g * inv, b * inv);
                     cv::Vec3f c = blendLumaChroma(orig, lut.data[id], lumaAmt, chromaAmt, 1.0f);
-                    if (skinActive) {
+                    if (bakeSkinInBg) {
                         c = applySkinTonePerfectorSrgb(c, p.skin, 1.0f);
                     }
                     baked.data[id] = orig * (1.0f - mixAmt) + c * mixAmt;
@@ -741,7 +742,7 @@ cv::Mat applyPaletteLut(const cv::Mat& srcRgb32f, const Lut3D& lut,
             const float* pRow     = needPerPixelPpl ? peopleMatte32f.ptr<float>(y) : nullptr;
             cv::Vec3f* oRow       = out.ptr<cv::Vec3f>(y);
             for (int x = 0; x < w; ++x) {
-                if (!needPerPixelPpl) {
+                if (!needPerPixelPpl || pRow[x] <= 0.002f) {
                     oRow[x] = sampleLutTrilinear(baked, sRow[x]);
                 } else {
                     cv::Vec3f mapped = sampleLutTrilinear(lut, sRow[x]);

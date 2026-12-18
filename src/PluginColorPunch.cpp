@@ -67,56 +67,56 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff) {
     OfxPropertySetHandle p = nullptr;
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kPreset, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Look Preset");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Preset");
     gSuites.prop->propSetString(p, kOfxParamPropHint, 0, "One-click starting character (updates sliders below)");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Custom");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Sweet & Lush Pop");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Wet & Glossy Cinema");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "Gritty & Wet (Tactile Noir)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 4, "Pre-LUT Log Density Boost");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Sweet & Lush");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Wet & Glossy");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "Gritty Noir");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 4, "Pre-LUT Log Boost");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kInputSpace, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Input Signal (Pre-LUT)");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Input");
     gSuites.prop->propSetString(p, kOfxParamPropHint, 0,
-        "Choose Log / Flat when placing Kinema Color Punch BEFORE a camera/creative LUT; choose Rec.709 for graded/standard footage");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Log / Flat (Pre-LUT Safe)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Rec.709 / sRGB (Standard)");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Linear / HDR Scene-Referred");
+        "Choose Log / Flat when placing Kinema Color Punch BEFORE a camera/creative LUT; choose Rec.709 for standard footage");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Log / Flat (Pre-LUT)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Rec.709 / sRGB");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "Linear / HDR");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
 
-    gSuites.defineDouble(pSet, kColorPunch, "Color Punch (Vibrance)",
+    gSuites.defineDouble(pSet, kColorPunch, "Punch",
                          "Perceptual Oklab color pop: enriches muted hues strongly while keeping vivid colors clip-free",
                          0.45, 0.0, 1.5, 0.0, 1.2, true);
-    gSuites.defineDouble(pSet, kSubDensity, "Subtractive Density (Richness)",
+    gSuites.defineDouble(pSet, kSubDensity, "Density",
                          "Photochemical film dye depth: darker, richer saturated colors instead of bright digital neon",
                          0.35, 0.0, 1.0, 0.0, 1.0, true);
-    gSuites.defineDouble(pSet, kWetness, "Wetness / Gloss Sheen",
+    gSuites.defineDouble(pSet, kWetness, "Wetness",
                          "Velvety deep shadow ink + glistening specular highlight sheen for a lush wet look",
                          0.25, 0.0, 1.0, 0.0, 1.0, true);
-    gSuites.defineDouble(pSet, kGrit, "Grit / Tactile Micro-Contrast",
+    gSuites.defineDouble(pSet, kGrit, "Grit",
                          "Halo-free local micro-contrast for gritty, punchy, tactile surfaces",
                          0.0, 0.0, 1.0, 0.0, 1.0, true);
-    gSuites.defineDouble(pSet, kSweetness, "Moody Slate <-> Sweet Glow",
+    gSuites.defineDouble(pSet, kSweetness, "Mood / Sweet",
                          "Positive = sweet warm honey highlights & lush mids; Negative = cool wet slate shadows",
                          0.15, -1.0, 1.0, -1.0, 1.0, true);
-    gSuites.defineDouble(pSet, kHighlightGuard, "Log / Highlight Rolloff Guard",
+    gSuites.defineDouble(pSet, kHighlightGuard, "Roll-Off",
                          "Soft shoulder protection so highlights stay strictly legal for downstream color LUTs",
                          0.80, 0.0, 1.0, 0.0, 1.0, false);
-    gSuites.defineDouble(pSet, kProtectSkin, "Protect Skin Tones",
+    gSuites.defineDouble(pSet, kProtectSkin, "Skin Protect",
                          "Automatic Oklab skin-locus guard so Color Punch & Grit never turn faces orange or crunchy",
                          0.55, 0.0, 1.0, 0.0, 1.0, true);
-    gSuites.defineDouble(pSet, kMasterMix, "Master Mix",
+    gSuites.defineDouble(pSet, kMasterMix, "Mix",
                          "Overall blend between original footage and Kinema Color Punch",
                          1.0, 0.0, 1.0, 0.0, 1.0, true);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kViewMode, &p);
-    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "View Mode");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Final Punched");
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "View");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Final");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Split Before / After");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
 
-    gSuites.defineBool(pSet, kFlipY, "Vertical Flip Fix (Host Y)", "Enabled for bottom-up OpenFX hosts", 1);
+    gSuites.defineBool(pSet, kFlipY, "Flip Y", "Enabled for bottom-up OpenFX hosts (Lightworks)", 1);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeInteger, kRefreshRev, &p);
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
@@ -137,7 +137,9 @@ OfxStatus onInstanceChanged(OfxImageEffectHandle inst, OfxPropertySetHandle inAr
 
     if (std::strcmp(name, kPreset) == 0) {
         int preset = gSuites.getInt(pSet, kPreset, time, 0);
-        if (preset == 1) {
+        if (preset >= 1 && preset <= 4) {
+            HostSuites::EditBracket edit(gSuites, pSet, "Apply Kinema Color Punch Preset");
+            if (preset == 1) {
             // Sweet & Lush Pop
             gSuites.setDouble(pSet, kColorPunch,     0.75);
             gSuites.setDouble(pSet, kSubDensity,     0.45);
@@ -176,6 +178,7 @@ OfxStatus onInstanceChanged(OfxImageEffectHandle inst, OfxPropertySetHandle inAr
             gSuites.setDouble(pSet, kProtectSkin,    0.65);
         }
         gSuites.bumpInt(pSet, kRefreshRev);
+        }
         return kOfxStatOK;
     }
     return kOfxStatReplyDefault;
