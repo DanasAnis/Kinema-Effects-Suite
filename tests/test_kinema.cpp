@@ -166,23 +166,34 @@ int main(int argc, char** argv) {
         okAccent = !acc.empty() && acc.size() == rgb.size();
         std::cout << (okAccent ? "PASS" : "FAIL") << " [Kinema Subject Accent 720p] time=" << msAcc << "ms\n";
 
-        // 3D Relight
+        // 3D Relight (cold normals vs cached-normals slider drag!)
         auto tr0 = std::chrono::steady_clock::now();
         Relight3DParams rp;
         cv::Mat nVis, lOnly;
-        cv::Mat relit = renderRelight3D(rgb, depthFull, rp, &nVis, &lOnly);
+        cv::Mat preNorm = computeDepthNormals(depthFull, rp.normalStrength, rp.normalSmoothPx);
+        cv::Mat relit = renderRelight3D(rgb, depthFull, rp, &nVis, &lOnly, &preNorm);
         auto tr1 = std::chrono::steady_clock::now();
+        rp.azimuthDeg = 35.0f; // simulated slider drag
+        auto tr2 = std::chrono::steady_clock::now();
+        cv::Mat relitDrag = renderRelight3D(rgb, depthFull, rp, nullptr, nullptr, &preNorm);
+        auto tr3 = std::chrono::steady_clock::now();
         double msRel = std::chrono::duration<double, std::milli>(tr1 - tr0).count();
-        okRelight = !relit.empty() && !nVis.empty() && !lOnly.empty();
-        std::cout << (okRelight ? "PASS" : "FAIL") << " [Kinema 3D Relight 720p] time=" << msRel << "ms\n";
+        double msRelDrag = std::chrono::duration<double, std::milli>(tr3 - tr2).count();
+        okRelight = !relit.empty() && !relitDrag.empty() && !nVis.empty() && !lOnly.empty();
+        std::cout << (okRelight ? "PASS" : "FAIL") << " [Kinema 3D Relight 720p] cold=" << msRel
+                  << "ms sliderDrag=" << msRelDrag << "ms\n";
 
-        // AI Cinematic Haze + Halation + Medium Format + Analog Film Imperfections
+        // AI Cinematic Haze + Filmic Cinema White Balance + Halation + Medium Format + Analog Film
+        CinematicHazeCache hCache;
+        const uint64_t fHash = KinemaCore::computeFrameHash(luma);
         auto th0 = std::chrono::steady_clock::now();
         CinematicHazeParams hp;
+        hp.wbTemp             = 0.35f;
+        hp.wbTint             = 0.12f;
         hp.halationAmount     = 0.4f;
         hp.mediumFormatPop    = 0.55f;
         hp.subtractiveDensity = 0.40f;
-        hp.lensSoftness       = 0.35f;
+        hp.lensSoftness       = 0.0f; // test fast fused single-pass path
         hp.lensVignette       = 0.35f;
         hp.printToe           = 0.20f;
         hp.filmGrain          = 0.018f;
@@ -193,14 +204,44 @@ int main(int argc, char** argv) {
         hp.filmDust           = 0.20f;
         hp.frameSeed          = 12;
         cv::Mat bOnly;
-        cv::Mat hazed = renderCinematicHaze(rgb, depthFull, hp, &bOnly);
+        cv::Mat hazed = renderCinematicHaze(rgb, depthFull, hp, &bOnly, &hCache, fHash);
         auto th1 = std::chrono::steady_clock::now();
+        hp.hazeDensity = 0.52f; // simulated Haze/Bloom/Halation slider drag (hits cached bloom pyramid & MF!)
+        auto th2 = std::chrono::steady_clock::now();
+        cv::Mat hazedDrag = renderCinematicHaze(rgb, depthFull, hp, nullptr, &hCache, fHash);
+        auto th3 = std::chrono::steady_clock::now();
         double msHaze = std::chrono::duration<double, std::milli>(th1 - th0).count();
+        double msHazeDrag = std::chrono::duration<double, std::milli>(th3 - th2).count();
         double hmn = 0, hmx = 0;
         cv::minMaxLoc(hazed, &hmn, &hmx);
-        okHaze = !hazed.empty() && !bOnly.empty() && std::isfinite(hmn) && std::isfinite(hmx);
-        std::cout << (okHaze ? "PASS" : "FAIL") << " [Kinema Look + Analog/MF 720p] time=" << msHaze
-                  << "ms range=[" << hmn << ", " << hmx << "]\n";
+
+        // Verify Filmic Cinema White Balance + Highlight-Safe Filmic Exposure (+1.5 EV lifts shadows/mids with zero blowout!)
+        cv::Mat wbTest(64, 192, CV_32FC3);
+        wbTest(cv::Rect(0, 0, 64, 64)).setTo(cv::Scalar(0.15f, 0.15f, 0.15f));    // deep shadow
+        wbTest(cv::Rect(64, 0, 64, 64)).setTo(cv::Scalar(0.50f, 0.50f, 0.50f));   // mid-gray
+        wbTest(cv::Rect(128, 0, 64, 64)).setTo(cv::Scalar(0.94f, 0.94f, 0.94f));  // bright highlight
+        cv::Mat zDepth(64, 192, CV_32FC1, cv::Scalar(0.0f));
+        CinematicHazeParams wbP;
+        wbP.hazeDensity = 0.0f; wbP.bloomAmount = 0.0f; wbP.halationAmount = 0.0f; wbP.filmicRolloff = 0.0f;
+        wbP.wbTemp = 0.65f; wbP.wbTint = 0.0f;
+        cv::Mat wbOut = renderCinematicHaze(wbTest, zDepth, wbP);
+        cv::Vec3f wbMid = wbOut.at<cv::Vec3f>(32, 96);
+        cv::Vec3f wbHi  = wbOut.at<cv::Vec3f>(32, 160);
+        bool okWb = (wbMid[0] > wbMid[2] + 0.08f) && (std::abs((wbHi[0] - wbHi[2])) < std::abs((wbMid[0] - wbMid[2])));
+
+        CinematicHazeParams expP;
+        expP.hazeDensity = 0.0f; expP.bloomAmount = 0.0f; expP.halationAmount = 0.0f; expP.filmicRolloff = 0.0f;
+        expP.exposureEV = 1.5f;
+        cv::Mat expOut = renderCinematicHaze(wbTest, zDepth, expP);
+        float eSh = expOut.at<cv::Vec3f>(32, 32)[0];
+        float eMd = expOut.at<cv::Vec3f>(32, 96)[0];
+        float eHi = expOut.at<cv::Vec3f>(32, 160)[0];
+        bool okExp = (eSh > 0.23f) && (eMd > 0.60f && eMd < 0.76f) && (eHi > 0.94f && eHi < 0.99f);
+
+        okHaze = !hazed.empty() && !hazedDrag.empty() && !bOnly.empty() && std::isfinite(hmn) && std::isfinite(hmx) && okWb && okExp;
+        std::cout << (okHaze ? "PASS" : "FAIL") << " [Kinema Look + Exp/WB + Analog/MF 720p] cold=" << msHaze
+                  << "ms sliderDrag=" << msHazeDrag << "ms exp(+1.5EV: 0.15->" << eSh
+                  << ", 0.50->" << eMd << ", 0.94->" << eHi << ")\n";
     }
 
     // 3. Test Kinema Palette (IDT, MKL, Split-Tone Zones + People Protect + .cube Export)
@@ -324,11 +365,30 @@ int main(int argc, char** argv) {
         float rgIn  = skinIn[0] - skinIn[1];
         float rgOut = skinOut[0] - skinOut[1];
         float skyDiff = std::abs(skyOut[0] - skyIn[0]) + std::abs(skyOut[1] - skyIn[1]) + std::abs(skyOut[2] - skyIn[2]);
-        okSkin = (rgOut > rgIn + 0.04f) && (skyDiff < 0.005f);
-        std::cout << (okSkin ? "PASS" : "FAIL") << " [Kinema Palette Skin Perfector] yellowSkin("
+        // 5b. Verify Deep Shaded Dark Skin (Fitzpatrick V-VI) responds cleanly to Gold/Rosy while neutral dark gray stays untouched!
+        cv::Mat darkImg(128, 256, CV_32FC3);
+        darkImg(cv::Rect(0, 0, 128, 128)).setTo(cv::Scalar(0.18f, 0.115f, 0.085f));   // shaded deep Black skin (L ~ 0.22)
+        darkImg(cv::Rect(128, 0, 128, 128)).setTo(cv::Scalar(0.12f, 0.12f, 0.12f));   // neutral dark charcoal clothing
+
+        PaletteParams pRosy, pGold;
+        pRosy.skin.warmthRosy = +0.85f; pRosy.masterMix = 1.0f;
+        pGold.skin.warmthRosy = -0.85f; pGold.masterMix = 1.0f;
+        cv::Mat darkRosy = applyPaletteLut(darkImg, idLut, pRosy);
+        cv::Mat darkGold = applyPaletteLut(darkImg, idLut, pGold);
+
+        cv::Vec3f dRosy = darkRosy.at<cv::Vec3f>(64, 64);
+        cv::Vec3f dGold = darkGold.at<cv::Vec3f>(64, 64);
+        cv::Vec3f dGray = darkRosy.at<cv::Vec3f>(64, 192);
+        // Rosy increases (R - G) relative to Gold, while Gold increases (G - B) warmth relative to Rosy, and charcoal stays neutral!
+        float rosyShift = (dRosy[0] - dRosy[1]) - (dGold[0] - dGold[1]);
+        float grayDiff = std::abs(dGray[0] - 0.12f) + std::abs(dGray[1] - 0.12f) + std::abs(dGray[2] - 0.12f);
+        bool okDarkSkin = (rosyShift > 0.012f) && (grayDiff < 0.005f);
+
+        okSkin = (rgOut > rgIn + 0.04f) && (skyDiff < 0.005f) && okDarkSkin;
+        std::cout << (okSkin ? "PASS" : "FAIL") << " [Kinema Palette Skin Perfector I-VI] yellowSkin("
                   << skinIn[0] << "," << skinIn[1] << "," << skinIn[2] << ") -> ("
                   << skinOut[0] << "," << skinOut[1] << "," << skinOut[2]
-                  << ") skyDiff=" << skyDiff << "\n";
+                  << ") shadedDarkSkin(rosy-gold dRG=" << rosyShift << ") grayDiff=" << grayDiff << "\n";
     }
 
     // 6. Test Kinema Color Punch (Log Pre-LUT Safety + Sweet/Wet + Gritty/Wet + 1080p speed)

@@ -28,10 +28,11 @@ Source Clip
 **Why this order works so well:**
 - **`Kinema 3D Relight`** adds subtle 3D key/rim wrap onto real geometry *before* atmosphere and grading — try `Directional` or `Rim / Backlight` at modest `Light Intensity (0.35–0.75)` with high `Surface Wrap Softness (0.60–0.85)` so it feels like a soft studio source rather than a harsh spotlight.
 - **`Kinema Look`** builds naturally on top of the relit scene:
-  - Keep `Near Clear Zone` around `0.15–0.30` so your foreground subject stays crisp and contrasty.
-  - Use `Haze Density (0.20–0.45)` + `Light Scatter Mix (0.45–0.75)` so bright windows, practical lamps, and skies glow organically through the air.
-  - Pair `Highlight Bloom (0.35–0.70)` with **`35mm Warm Halation (0.15–0.40)`** and `Filmic Highlight Roll-Off (0.60–0.80)` to soften harsh digital highlights into an organic cinema shoulder.
-  - Turn on **`Protect People (AI EoMT-S)`** when you want heavier fog or darker background exposure behind a talking subject while keeping skin and clothing clean.
+  - Use the top-level highlight-safe **`Exposure`** (`-2.5..+2.5 EV` photographic Möbius curve — lifts dark shadows and balances midtones cleanly without blowing out bright skies/highlights) and optical **`White Balance` / `WB Tint`** (CTO/CTB printer-light balance with highlight-white protection) right before optics so exposure and warmth feed Bloom & Halation organically.
+  - Inside **`Atmosphere`**, keep `Near Clear` around `0.15–0.30` so foreground subjects stay crisp, and balance `Haze (0.20–0.45)` + `Scatter (0.45–0.75)` so bright windows and practical lamps glow through the air.
+  - Inside **`Bloom & Halation`**, pair `Bloom (0.35–0.70)` with **`Halation (0.15–0.40)`** and `Roll-Off (0.60–0.80)`.
+  - Turn on **`Protect People`** when you want heavier haze or darker background exposure behind a talking subject while keeping skin and clothing clean.
+  - *Zero-AI Fast Tip:* Setting `Haze`, `Soften`, `Bg EV`, and `3D Pop` to `0.0` automatically **bypasses AI Depth** so you can use `Exposure + White Balance + Bloom + Halation + Analog Film` at pure real-time speed on any hardware!
 - **Lightworks Colour Correction / LUT** at the end ties the sculpted light, atmospheric depth, and highlight glow into one cohesive graded image.
 - *Bonus:* Because `Kinema 3D Relight` and `Kinema Look` share the same `KinemaCore` depth cache, **Depth Anything 3 runs only once per frame** for the whole stack!
 
@@ -80,12 +81,12 @@ Sharp binary cutouts on video can reveal slight outline seams on hair or fast mo
 
 ---
 
-### Recipe F — Cinema & Print Skin Tone Perfector (`Kinema Palette`)
-Built directly into **`Kinema Palette`**, the Skin Tone Perfector works **completely standalone** (no Reference Image required!) or combined with a reference look — and bakes cleanly into exported `.cube` LUTs:
-1. Drop **`Kinema Palette`** onto your clip and switch **`View Mode`** → **`Skin Mask Preview`** briefly to verify only skin tones are targeted.
-2. Raise **`Skin: Tone Correct (I-Line)`** (`0.35–0.75`) to pull yellow, greenish, or magenta camera skin casts smoothly onto the ideal cinema/print skin hue locus without touching skies, foliage, or neutral backgrounds.
-3. Fine-tune **`Skin: Golden ↔ Rosy Peach`** (`+0.15 to +0.35` fixes yellow-tinted digital cameras toward healthy filmic peach; negative shifts toward sunlit bronze), **`Skin: Richness / Fullness`**, **`Skin: De-Blotch Uniformity`**, and **`Skin: Face Light Lift`**.
-4. Optional: enable **`Skin: Restrict to AI People Mask`** if warm wood furniture or yellow walls share the exact hue of skin in your shot.
+### Recipe F — Universal Cinema & Print Skin Tone Perfector (`Kinema Palette`)
+Built directly into **`Kinema Palette → Skin Tone`**, the Skin Tone Perfector works **completely standalone** (no Reference Image required!) or combined with a reference look — and uses **luminance-relative Oklab chroma detection** so it responds naturally across **all Fitzpatrick I–VI skin tones (from fair to deep shaded dark skin)** while leaving neutral dark clothing and backgrounds untouched:
+1. Drop **`Kinema Palette`** onto your clip and switch **`View`** → **`Skin Mask`** briefly to verify skin coverage on every face.
+2. Raise **`Tone Line`** (`0.35–0.75`) to pull yellow, greenish, or magenta camera skin casts smoothly onto the ideal cinema/print skin hue locus.
+3. Fine-tune **`Gold / Rosy`** (positive shifts toward healthy rosy peach on light skin or rich warm mahogany-rose on deep skin; negative shifts toward warm sunlit golden-bronze), **`Richness`**, **`Uniformity`**, and **`Face Lift`**.
+4. Optional: enable **`AI People Only`** if warm wood furniture, leather, or yellow walls share the exact hue of skin in your shot.
 
 ---
 
@@ -116,19 +117,19 @@ Designed for standard 24-patch **ColorChecker Classic** (`4×6` grid: Dark Skin 
 
 AI depth and segmentation models are computationally heavy during live playback — **baking** solves that cleanly:
 
-1. **Bake AI Mask / 3D Depth (`Turn AI Off`) — Fastest Real-Time Playback:**
+1. **Bake AI Pass (`Bake AI Pass` Drawer) — Fastest Real-Time Playback:**
    - Dial in your model choice, resolution, and frame stride on a hero frame first.
-   - Click **`Bake AI Mask / 3D Depth (Turn AI Off)…`** (available on all 5 AI plugins) and pick a dedicated folder for that clip.
-   - Kinema precomputes every frame (with a native progress bar, ETA, and Cancel button) into compact 16-bit lossless `.kbm` files, then **unloads the AI model completely**. Playback reads directly from the baked folder at **~0.2 ms/frame** with full-resolution Guided Edge Snapping still live!
-   - Need to change the AI model or re-run on new footage? Click **`Clear Baked Mask (Re-Enable AI)`** to remove the baked sequence and turn live AI back on immediately.
-2. **While Rough-Editing / Before Baking:**
-   - Set **`Depth Resolution`** → **`Fast (364px)`** (guided edge snapping still locks depth boundaries to full 1080p/4K edges!).
-   - Set **`AI Frame Stride`** → **`Every 2nd Frame`** (2× faster) or **`Every 3rd Frame`** (3× faster) — baked sequences also interpolate skipped stride frames automatically!
-   - Enable **`Persistent Disk Cache (~/.cache/kinema)`** so cached frames load in **< 1 ms** even after closing and reopening Lightworks.
-3. **Before Final Export:**
-   - Bake (or render) at **`Balanced (504px)`** or **`High (644px)`** with **`AI Frame Stride`** set to **`Every Frame`** for maximum final quality.
-4. **Optional NVIDIA CUDA Speedup:**
-   - Kinema ships ready for **WebGPU (Vulkan)** across NVIDIA, AMD, and Intel GPUs. If you have an NVIDIA GPU with CUDA + cuDNN 9 and drop CUDA-enabled `libonnxruntime.so` + `libonnxruntime_providers_cuda.so` into `Kinema.ofx.bundle/Contents/Linux-x86-64/`, `Compute Backend = Auto` will automatically pick **CUDA**.
+   - Open **`Bake AI Pass`** and click **`Bake …`** (available on all 5 AI plugins) to precompute compact 16-bit lossless `.kbm` files into a dedicated folder, then **unload the AI model completely**. Playback runs at **~0.2 ms/frame** with full-resolution Fast Guided Edge Snapping still live!
+   - Need to re-run AI on new footage? Click **`Clear Bake`** to remove the baked sequence and re-enable live AI immediately.
+2. **RAM-First Interactive Caching (SSD-Safe):**
+   - Dragging sliders on a paused frame uses **100% RAM caches** (refined depth, 3D surface normals, bloom pyramid, grain field, and model-path lookup) with **zero disk writes**. **`AI & Cache → Disk Cache`** is **Off by default** and only writes compact masks once per unique frame if explicitly enabled.
+3. **While Rough-Editing / Before Baking:**
+   - Set **`AI & Cache → Depth Quality`** → **`Fast (364px)`** and **`Frame Stride`** → **`Every 2nd (2x)`** or **`Every 3rd (3x)`** (Fast Guided Edge Snapping still locks boundaries to full-res edges!).
+   - In **`Kinema Look`**, zeroing `Haze`, `Soften`, `Bg EV`, and `3D Pop` skips AI Depth automatically for instant real-time Exposure, White Balance, Bloom, Halation, and Analog Film.
+4. **Before Final Export:**
+   - Switch **`Depth Quality`** back to **`Balanced (504px)`** or **`High (644px)`** and **`Frame Stride`** to **`Every Frame`** (or Bake at full quality).
+5. **Optional NVIDIA CUDA Speedup:**
+   - Kinema ships ready for **WebGPU (Vulkan)** across NVIDIA, AMD, and Intel GPUs. If you have an NVIDIA GPU with CUDA + cuDNN 9 and drop CUDA-enabled `libonnxruntime.so` + `libonnxruntime_providers_cuda.so` into `Kinema.ofx.bundle/Contents/Linux-x86-64/`, `Acceleration = Auto` will automatically pick **CUDA**.
 
 ---
 

@@ -74,6 +74,13 @@ struct PaletteInstanceData {
     uint64_t lutKeyRefHash = 0;
     int lutKeyMethod = -1;
     int lutKeyGuardQ = -1;
+
+    // Cached refined AI People matte (instant 0ms reuse when dragging Tone/Color/Skin sliders on same frame!)
+    cv::Mat cachedPeopleMatte;
+    uint64_t pplKeyFrameHash = 0;
+    int pplKeyFrameIdx = -999999;
+    int pplKeyW = 0, pplKeyH = 0;
+    int pplKeySnapQ = -1;
 };
 
 PaletteInstanceData* getInstData(OfxImageEffectHandle inst) {
@@ -542,10 +549,35 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
         req.frameStride = std::clamp(gSuites.getInt(pSet, kFrameStride, time, 0), 0, 2) + 1;
         req.useDiskCache = (gSuites.getInt(pSet, kUseDiskCache, time, 0) != 0);
 
-        InferenceOutput pInf = KinemaCore::instance().getOrInfer(rgb32f, luma32f, req);
-        if (pInf.ok && !pInf.matte32f.empty()) {
-            const float snap = static_cast<float>(gSuites.getDouble(pSet, kEdgeSnap, time, 0.65));
-            peopleMatte = refineMatteWithGuide(pInf.matte32f, luma32f, snap);
+        const float snap = static_cast<float>(gSuites.getDouble(pSet, kEdgeSnap, time, 0.65));
+        const int snapQ = static_cast<int>(std::lround(snap * 100.0f));
+        const uint64_t fHash = KinemaCore::computeFrameHash(luma32f);
+        bool hitPpl = false;
+        if (data) {
+            std::lock_guard<std::mutex> lk(data->mtx);
+            if (!data->cachedPeopleMatte.empty() &&
+                data->pplKeyFrameIdx == req.frameIndex &&
+                data->pplKeyFrameHash == fHash &&
+                data->pplKeyW == w && data->pplKeyH == h &&
+                data->pplKeySnapQ == snapQ) {
+                peopleMatte = data->cachedPeopleMatte;
+                hitPpl = true;
+            }
+        }
+        if (!hitPpl) {
+            InferenceOutput pInf = KinemaCore::instance().getOrInfer(rgb32f, luma32f, req);
+            if (pInf.ok && !pInf.matte32f.empty()) {
+                peopleMatte = refineMatteWithGuide(pInf.matte32f, luma32f, snap);
+                if (data) {
+                    std::lock_guard<std::mutex> lk(data->mtx);
+                    data->cachedPeopleMatte = peopleMatte;
+                    data->pplKeyFrameIdx = req.frameIndex;
+                    data->pplKeyFrameHash = fHash;
+                    data->pplKeyW = w;
+                    data->pplKeyH = h;
+                    data->pplKeySnapQ = snapQ;
+                }
+            }
         }
     }
 

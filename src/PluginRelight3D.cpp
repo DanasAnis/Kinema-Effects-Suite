@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 
 namespace fs = std::filesystem;
 
@@ -15,6 +16,27 @@ namespace kinema {
 namespace {
 
 static HostSuites gSuites;
+
+struct RelightInstanceData {
+    std::mutex mtx;
+    int      frameIdx = -999999;
+    uint64_t frameHash = 0;
+    int      w = 0, h = 0;
+    std::string sig;
+    int      tempQ = -1, snapQ = -1;
+    cv::Mat  depthMap;
+
+    int      normStrQ = -1, normSmoothQ = -1;
+    cv::Mat  normals;
+};
+
+RelightInstanceData* getRelightInst(OfxImageEffectHandle inst) {
+    OfxPropertySetHandle props = nullptr;
+    if (gSuites.effect->getPropertySet(inst, &props) != kOfxStatOK || !props) return nullptr;
+    void* ptr = nullptr;
+    gSuites.prop->propGetPointer(props, kOfxPropInstanceData, 0, &ptr);
+    return static_cast<RelightInstanceData*>(ptr);
+}
 
 constexpr const char* kName      = "Kinema 3D Relight";
 constexpr const char* kShortName = "KinemaRelight";
@@ -307,21 +329,48 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
     ofxToFloatFrames(static_cast<const uint8_t*>(srcPtr), srcRB, pd, w, h, flipY, rgb32f, luma32f, alpha32f);
 
     InferenceRequest req = readDepthReq(pSet, time);
-    InferenceOutput inf = KinemaCore::instance().getOrInfer(rgb32f, luma32f, req);
-    if (!inf.ok || inf.matte32f.empty()) {
-        copyOfxPassThrough(static_cast<const uint8_t*>(srcPtr), srcRB, static_cast<uint8_t*>(dstPtr), dstRB, pd, w, h);
-        gSuites.effect->clipReleaseImage(srcImg);
-        gSuites.effect->clipReleaseImage(dstImg);
-        return kOfxStatOK;
-    }
-
     const std::string resolved = KinemaCore::resolveModelPath(req.kind, req.modelsDir, req.customModelFile);
     const std::string sig = KinemaCore::buildSignature(req, resolved);
     const float tempS = static_cast<float>(gSuites.getDouble(pSet, kTemporal, time, 0.40));
-    cv::Mat stable = KinemaCore::instance().temporalBlendCached(req, sig, req.frameIndex, inf.matte32f, tempS);
+    const float snap  = static_cast<float>(gSuites.getDouble(pSet, kEdgeSnap, time, 0.65));
+    const int tempQ = static_cast<int>(std::lround(tempS * 100.0f));
+    const int snapQ = static_cast<int>(std::lround(snap * 100.0f));
+    const uint64_t fHash = KinemaCore::computeFrameHash(luma32f);
 
-    const float snap = static_cast<float>(gSuites.getDouble(pSet, kEdgeSnap, time, 0.65));
-    cv::Mat depthMap = refineMatteWithGuide(stable, luma32f, snap);
+    auto* rInst = getRelightInst(inst);
+    cv::Mat depthMap;
+    bool hitDepth = false;
+    if (rInst) {
+        std::lock_guard<std::mutex> lk(rInst->mtx);
+        if (!rInst->depthMap.empty() &&
+            rInst->frameIdx == req.frameIndex && rInst->frameHash == fHash &&
+            rInst->w == w && rInst->h == h && rInst->sig == sig &&
+            rInst->tempQ == tempQ && rInst->snapQ == snapQ) {
+            depthMap = rInst->depthMap;
+            hitDepth = true;
+        }
+    }
+    if (!hitDepth) {
+        InferenceOutput inf = KinemaCore::instance().getOrInfer(rgb32f, luma32f, req);
+        if (!inf.ok || inf.matte32f.empty()) {
+            copyOfxPassThrough(static_cast<const uint8_t*>(srcPtr), srcRB, static_cast<uint8_t*>(dstPtr), dstRB, pd, w, h);
+            gSuites.effect->clipReleaseImage(srcImg);
+            gSuites.effect->clipReleaseImage(dstImg);
+            return kOfxStatOK;
+        }
+        cv::Mat stable = KinemaCore::instance().temporalBlendCached(req, sig, req.frameIndex, inf.matte32f, tempS);
+        depthMap = refineMatteWithGuide(stable, luma32f, snap);
+        if (rInst) {
+            std::lock_guard<std::mutex> lk(rInst->mtx);
+            rInst->frameIdx = req.frameIndex;
+            rInst->frameHash = fHash;
+            rInst->w = w; rInst->h = h;
+            rInst->sig = sig;
+            rInst->tempQ = tempQ; rInst->snapQ = snapQ;
+            rInst->depthMap = depthMap;
+            rInst->normals.release(); // invalidate cached normals when depth updates
+        }
+    }
 
     Relight3DParams rp;
     rp.type           = static_cast<RelightType>(std::clamp(gSuites.getInt(pSet, kLightType, time, 0), 0, 2));
@@ -343,6 +392,22 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
     rp.normalSmoothPx = static_cast<float>(gSuites.getDouble(pSet, kNormalSmooth, time, 4.0));
     rp.masterMix      = static_cast<float>(gSuites.getDouble(pSet, kMasterMix, time, 1.0));
 
+    // Reuse cached 3D surface normals (0ms!) while dragging Azimuth / Elevation / Point / Intensity / Color!
+    cv::Mat cachedNorms;
+    const int nStrQ = static_cast<int>(std::lround(rp.normalStrength * 50.0f));
+    const int nSmoQ = static_cast<int>(std::lround(rp.normalSmoothPx * 20.0f));
+    if (rInst) {
+        std::lock_guard<std::mutex> lk(rInst->mtx);
+        if (!rInst->normals.empty() && rInst->normStrQ == nStrQ && rInst->normSmoothQ == nSmoQ) {
+            cachedNorms = rInst->normals;
+        } else {
+            cachedNorms = computeDepthNormals(depthMap, rp.normalStrength, rp.normalSmoothPx);
+            rInst->normals = cachedNorms;
+            rInst->normStrQ = nStrQ;
+            rInst->normSmoothQ = nSmoQ;
+        }
+    }
+
     const int viewMode = std::clamp(gSuites.getInt(pSet, kViewMode, time, 0), 0, 4);
     cv::Mat normalsVis, lightOnly;
     cv::Mat outRgb;
@@ -357,7 +422,8 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
     } else {
         outRgb = renderRelight3D(rgb32f, depthMap, rp,
                                  (viewMode == 2) ? &normalsVis : nullptr,
-                                 (viewMode == 1) ? &lightOnly : nullptr);
+                                 (viewMode == 1) ? &lightOnly : nullptr,
+                                 cachedNorms.empty() ? nullptr : &cachedNorms);
         if (viewMode == 1) outRgb = lightOnly;
         else if (viewMode == 2) outRgb = normalsVis;
         else if (viewMode == 4) {
@@ -386,8 +452,21 @@ OfxStatus pluginMain(const char* action, const void* handle,
     if (std::strcmp(action, kOfxActionUnload) == 0) return kOfxStatOK;
     if (std::strcmp(action, kOfxActionDescribe) == 0) return onDescribe(eff);
     if (std::strcmp(action, kOfxImageEffectActionDescribeInContext) == 0) return onDescribeInContext(eff);
-    if (std::strcmp(action, kOfxActionCreateInstance) == 0) return kOfxStatOK;
-    if (std::strcmp(action, kOfxActionDestroyInstance) == 0) return kOfxStatOK;
+    if (std::strcmp(action, kOfxActionCreateInstance) == 0) {
+        auto* d = new RelightInstanceData();
+        OfxPropertySetHandle props = nullptr;
+        if (gSuites.effect->getPropertySet(eff, &props) == kOfxStatOK && props)
+            gSuites.prop->propSetPointer(props, kOfxPropInstanceData, 0, d);
+        else delete d;
+        return kOfxStatOK;
+    }
+    if (std::strcmp(action, kOfxActionDestroyInstance) == 0) {
+        delete getRelightInst(eff);
+        OfxPropertySetHandle props = nullptr;
+        if (gSuites.effect->getPropertySet(eff, &props) == kOfxStatOK && props)
+            gSuites.prop->propSetPointer(props, kOfxPropInstanceData, 0, nullptr);
+        return kOfxStatOK;
+    }
     if (std::strcmp(action, kOfxImageEffectActionGetFramesNeeded) == 0)
         return handleGetFramesNeededSingle(gSuites, inArgs, outArgs);
     if (std::strcmp(action, kOfxActionInstanceChanged) == 0) return onInstanceChanged(eff, inArgs);

@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <numeric>
@@ -30,17 +32,52 @@ inline float clamp01(float v) {
     return (v < 0.0f) ? 0.0f : ((v > 1.0f) ? 1.0f : v);
 }
 
+struct PaletteSrgbLuts {
+    static constexpr int N = 4096;
+    float s2l[N + 1];
+    float l2s[N + 1];
+    PaletteSrgbLuts() {
+        for (int i = 0; i <= N; ++i) {
+            float u = static_cast<float>(i) / static_cast<float>(N);
+            s2l[i] = (u <= 0.04045f) ? (u / 12.92f) : std::pow((u + 0.055f) / 1.055f, 2.4f);
+            l2s[i] = (u <= 0.0031308f) ? (12.92f * u) : (1.055f * std::pow(u, 1.0f / 2.4f) - 0.055f);
+        }
+    }
+    static inline float lookup(const float* tbl, float u) {
+        float f = clamp01(u) * static_cast<float>(N);
+        int i0 = static_cast<int>(f);
+        int i1 = (i0 < N) ? (i0 + 1) : N;
+        float t = f - static_cast<float>(i0);
+        return tbl[i0] * (1.0f - t) + tbl[i1] * t;
+    }
+};
+
+inline const PaletteSrgbLuts& paletteSrgbLuts() {
+    static const PaletteSrgbLuts kLuts;
+    return kLuts;
+}
+
 inline float srgbToLinear(float c) {
-    c = clamp01(c);
-    return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+    return PaletteSrgbLuts::lookup(paletteSrgbLuts().s2l, c);
 }
 
 inline float linearToSrgb(float c) {
-    c = clamp01(c);
-    return (c <= 0.0031308f) ? (12.92f * c) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
+    return PaletteSrgbLuts::lookup(paletteSrgbLuts().l2s, c);
 }
 
-// Exact Björn Ottosson sRGB -> Oklab transform
+inline float fastCbrtPos(float x) {
+    if (x <= 1e-12f) return 0.0f;
+    uint32_t bits = 0;
+    std::memcpy(&bits, &x, sizeof(bits));
+    bits = bits / 3u + 709921077u;
+    float y = 0.0f;
+    std::memcpy(&y, &bits, sizeof(y));
+    y = (2.0f * y + x / (y * y)) * (1.0f / 3.0f);
+    y = (2.0f * y + x / (y * y)) * (1.0f / 3.0f);
+    return y;
+}
+
+// Fast exact-precision Björn Ottosson sRGB -> Oklab transform
 inline cv::Vec3f srgbToOklab(const cv::Vec3f& srgb) {
     float r = srgbToLinear(srgb[0]);
     float g = srgbToLinear(srgb[1]);
@@ -50,9 +87,9 @@ inline cv::Vec3f srgbToOklab(const cv::Vec3f& srgb) {
     float m = 0.2119034982f * r + 0.6806995451f * g + 0.1073969566f * b;
     float s = 0.0883024619f * r + 0.2817188376f * g + 0.6299787005f * b;
 
-    float l_ = std::cbrt(std::max(0.0f, l));
-    float m_ = std::cbrt(std::max(0.0f, m));
-    float s_ = std::cbrt(std::max(0.0f, s));
+    float l_ = fastCbrtPos(l);
+    float m_ = fastCbrtPos(m);
+    float s_ = fastCbrtPos(s);
 
     return cv::Vec3f(
         0.2104542553f * l_ + 0.7936177850f * m_ - 0.0040720468f * s_,
@@ -515,20 +552,30 @@ inline float computeSkinProbabilityOklab(const cv::Vec3f& lab) {
     const float a = lab[1];
     const float b = lab[2];
     const float C = std::sqrt(a * a + b * b);
-    if (C < 0.012f || L < 0.12f || L > 0.985f) return 0.0f;
+    // Universal Fitzpatrick I-VI skin detection:
+    // In Oklab, absolute chroma C scales proportionally with lightness L, so deep/shaded
+    // dark skin (Fitzpatrick V-VI, L = 0.15..0.38) has smaller absolute C (0.015..0.045)
+    // but the same relative saturation (C / L ~ 0.07..0.28) and the same I-Line hue (~44 deg).
+    if (C < 0.006f || L < 0.08f || L > 0.985f) return 0.0f;
 
+    const float relC = C / std::max(0.16f, L);
     const float h = std::atan2(b, a);
-    // Capture center at ~50 deg (0.87 rad) with wide Gaussian falloff (sigma = 0.56 rad ~32 deg)
-    // so yellow-green camera casts (up to ~88 deg) AND magenta casts (down to ~12 deg) are caught cleanly.
-    const float dh = wrapAnglePi(h - 0.87f);
-    const float wH = std::exp(-0.5f * (dh / 0.56f) * (dh / 0.56f));
-    const float wC = smoothstepF(0.014f, 0.042f, C) * (1.0f - smoothstepF(0.165f, 0.255f, C));
-    const float wL = smoothstepF(0.14f, 0.28f, L) * (1.0f - smoothstepF(0.89f, 0.98f, L));
+    // Capture center at ~49 deg (0.86 rad) with wide Gaussian falloff (sigma = 0.58 rad ~33 deg)
+    // so yellow-green/olive casts AND cool/magenta casts are caught cleanly across all skin tones.
+    const float dh = wrapAnglePi(h - 0.86f);
+    const float wH = std::exp(-0.5f * (dh / 0.58f) * (dh / 0.58f));
+    // Relative chroma gate keeps neutral dark blacks/grays untouched while giving full weight to shaded dark skin!
+    const float wC = smoothstepF(0.040f, 0.085f, relC)
+                   * (1.0f - smoothstepF(0.30f, 0.46f, relC))
+                   * smoothstepF(0.006f, 0.015f, C)
+                   * (1.0f - smoothstepF(0.18f, 0.27f, C));
+    const float wL = smoothstepF(0.08f, 0.19f, L) * (1.0f - smoothstepF(0.89f, 0.98f, L));
     return clamp01(wH * wC * wL);
 }
 
-// Apply cinema/print Skin Tone Perfector in Oklab space (I-Line hue alignment, yellow-cast removal,
-// rosy/golden balance, blotch uniformity, subtractive richness, and soft face-light dodge/burn).
+// Apply universal cinema/print Skin Tone Perfector in Oklab space (Fitzpatrick I-VI:
+// I-Line hue alignment, yellow/green cast removal, luminance-adaptive rosy/golden balance,
+// blotch uniformity, subtractive richness, and soft face-light dodge/burn).
 inline cv::Vec3f applySkinTonePerfectorSrgb(const cv::Vec3f& srgb, const SkinToneParams& sp, float gate = 1.0f) {
     if (!sp.isActive() || gate <= 0.001f) return srgb;
 
@@ -542,9 +589,15 @@ inline cv::Vec3f applySkinTonePerfectorSrgb(const cv::Vec3f& srgb, const SkinTon
     float C = std::sqrt(a * a + b * b);
     float h = std::atan2(b, a);
 
-    // Ideal cinema/print I-Line skin hue in Oklab (~44.5 deg = 0.777 rad for Macbeth Light & Dark Skin)
+    // Ideal cinema/print I-Line skin hue in Oklab (~44.5 deg = 0.777 rad across Macbeth Light & Dark Skin)
     const float rosy = std::max(-1.0f, std::min(1.0f, sp.warmthRosy));
-    const float hTarget = 0.777f - 0.15f * rosy; // +rosy -> peach/rosy (~36 deg), -rosy -> golden (~53 deg)
+    // Perceptually balanced hue swing across Fitzpatrick I-VI:
+    // Because dark skin has smaller absolute Oklab chroma C, a slightly wider angular swing (~18 deg)
+    // produces the exact same visual Gold (warm bronze) <-> Rosy (rich mahogany-rose) responsiveness
+    // on shaded dark skin as ~11.5 deg produces on lighter skin, without ever looking chalky!
+    const float darkBlend = 1.0f - smoothstepF(0.22f, 0.52f, L);
+    const float rosySwing = 0.20f + 0.13f * darkBlend;
+    const float hTarget = 0.777f - rosySwing * rosy;
 
     const float corr = clamp01(sp.toneCorrect);
     const float unif = clamp01(sp.uniformity);
@@ -554,35 +607,36 @@ inline cv::Vec3f applySkinTonePerfectorSrgb(const cv::Vec3f& srgb, const SkinTon
     float pull = std::min(0.88f, (0.72f * corr + 0.35f * unif) * wSkin);
     h = wrapAnglePi(h + dh * pull);
 
-    // Allow subtle direct warmth/rosiness nudge even when toneCorrect == 0
+    // Allow direct warmth/rosiness shift even when toneCorrect == 0
     if (corr < 0.25f && std::abs(rosy) > 0.001f) {
-        float directShift = -0.14f * rosy * (1.0f - corr * 4.0f) * wSkin;
+        float directShift = -rosySwing * 1.10f * rosy * (1.0f - corr * 4.0f) * wSkin;
         h = wrapAnglePi(h + directShift);
     }
 
-    // 2. Uniformity gently tames blotchy over-saturated red/yellow patches toward natural cinema chroma
+    // 2. Luminance-adaptive uniformity gently tames blotchy patches proportional to skin lightness
     if (unif > 0.001f) {
-        const float idealC = 0.072f + 0.015f * (1.0f - std::abs(L - 0.58f) * 2.0f);
+        const float idealC = std::max(0.028f, std::min(0.095f, 0.135f * L));
         if (C > idealC) {
             C = C + (idealC - C) * (0.38f * unif * wSkin);
         }
     }
 
-    // 3. Richness with gentle subtractive film depth (never turns skin neon!)
+    // 3. Richness with luminance-adaptive subtractive film depth (rich dark bronze/mahogany, never chalky or neon!)
     const float rich = std::max(-1.0f, std::min(1.0f, sp.richness));
     if (std::abs(rich) > 0.001f) {
         const float cScale = 1.0f + 0.42f * rich * wSkin;
         C = std::max(0.0f, C * cScale);
         if (rich > 0.0f) {
-            // Subtle photochemical density deepening as skin gets richer
-            L = std::max(0.0f, L - 0.025f * rich * wSkin * smoothstepF(0.04f, 0.14f, C));
+            const float relC = C / std::max(0.16f, L);
+            // Subtle photochemical density deepening scaled to relative chroma & lightness so dark skin stays luminous
+            L = std::max(0.0f, L - 0.025f * rich * wSkin * smoothstepF(0.08f, 0.26f, relC) * smoothstepF(0.14f, 0.35f, L));
         }
     }
 
-    // 4. Soft cinema face-light luminance dodge/burn with highlight shoulder protection
+    // 4. Soft cinema face-light luminance dodge/burn with smooth shadow & highlight protection (works down to L=0.12!)
     const float lift = std::max(-0.5f, std::min(0.5f, sp.lumaLift));
     if (std::abs(lift) > 0.001f) {
-        const float shoulder = (1.0f - L) * std::min(1.0f, L * 3.2f);
+        const float shoulder = (1.0f - L) * std::min(1.0f, L * 5.0f);
         L = clamp01(L + lift * 0.22f * wSkin * shoulder);
     }
 

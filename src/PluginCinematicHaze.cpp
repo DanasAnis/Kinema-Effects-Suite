@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 
 namespace fs = std::filesystem;
 
@@ -23,6 +24,9 @@ constexpr const char* kGrouping  = "Kinema";
 constexpr const char* kId        = "com.kinema.ofx.Look";
 
 constexpr const char* kFormatPreset   = "formatPreset";
+constexpr const char* kExposureEV     = "exposureEV";
+constexpr const char* kWbTemp         = "wbTemp";
+constexpr const char* kWbTint         = "wbTint";
 constexpr const char* kProtectPeople  = "protectPeople";
 constexpr const char* kDepthNear     = "depthNear";
 constexpr const char* kDepthFar      = "depthFar";
@@ -62,6 +66,30 @@ constexpr const char* kTemporal      = "temporalSmooth";
 constexpr const char* kFlipY         = "flipInputY";
 constexpr const char* kStatus        = "statusMsg";
 constexpr const char* kRefreshRev    = "refreshRev";
+
+struct LookInstanceData {
+    std::mutex mtx;
+    // Instant refined depth cache (0ms Guided Filter + Temporal Blend on slider drags!)
+    int      depthFrameIdx = -999999;
+    uint64_t depthFrameHash = 0;
+    int      depthW = 0, depthH = 0;
+    std::string depthSig;
+    int      depthTempQ = -1;
+    int      depthSnapQ = -1;
+    int      depthProtectPpl = -1;
+    cv::Mat  cachedEffDepth;
+
+    // Bloom Pyramid & Medium Format Low-Pass cache
+    CinematicHazeCache hazeCache;
+};
+
+LookInstanceData* getInstData(OfxImageEffectHandle inst) {
+    OfxPropertySetHandle props = nullptr;
+    if (gSuites.effect->getPropertySet(inst, &props) != kOfxStatOK || !props) return nullptr;
+    void* ptr = nullptr;
+    gSuites.prop->propGetPointer(props, kOfxPropInstanceData, 0, &ptr);
+    return static_cast<LookInstanceData*>(ptr);
+}
 
 InferenceRequest readDepthReq(OfxParamSetHandle pSet, double time) {
     InferenceRequest r;
@@ -130,6 +158,16 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff) {
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "16mm Indie Film");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 4, "Vintage Soft Portrait");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+
+    gSuites.defineDouble(pSet, kExposureEV, "Exposure",
+                         "Highlight-safe filmic exposure (EV): cleanly lifts shadows and opens midtones via a photographic H&D curve without blowing out highlights",
+                         0.0, -2.5, 2.5, -2.0, 2.0, true);
+    gSuites.defineDouble(pSet, kWbTemp, "White Balance",
+                         "Filmic cinema CTO/CTB optical color temperature (-1 = cool moonlight tungsten, +1 = warm golden cinema) with clean highlight-white protection",
+                         0.0, -1.0, 1.0, -1.0, 1.0, true);
+    gSuites.defineDouble(pSet, kWbTint, "WB Tint",
+                         "Filmic CC Green <-> Rosy Magenta optical balance (fixes fluorescent/LED casts)",
+                         0.0, -1.0, 1.0, -1.0, 1.0, true);
 
     gSuites.defineBool(pSet, kProtectPeople, "Protect People",
                        "Keep foreground people crisp via AI EoMT-S while haze wraps cleanly behind them", 0);
@@ -375,46 +413,20 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
     cv::Mat rgb32f, luma32f, alpha32f;
     ofxToFloatFrames(static_cast<const uint8_t*>(srcPtr), srcRB, pd, w, h, flipY, rgb32f, luma32f, alpha32f);
 
-    InferenceRequest req = readDepthReq(pSet, time);
-    InferenceOutput inf = KinemaCore::instance().getOrInfer(rgb32f, luma32f, req);
-    if (!inf.ok || inf.matte32f.empty()) {
-        copyOfxPassThrough(static_cast<const uint8_t*>(srcPtr), srcRB, static_cast<uint8_t*>(dstPtr), dstRB, pd, w, h);
-        gSuites.effect->clipReleaseImage(srcImg);
-        gSuites.effect->clipReleaseImage(dstImg);
-        return kOfxStatOK;
-    }
-
-    const std::string resolved = KinemaCore::resolveModelPath(req.kind, req.modelsDir, req.customModelFile);
-    const std::string sig = KinemaCore::buildSignature(req, resolved);
-    const float tempS = static_cast<float>(gSuites.getDouble(pSet, kTemporal, time, 0.35));
-    cv::Mat stable = KinemaCore::instance().temporalBlendCached(req, sig, req.frameIndex, inf.matte32f, tempS);
-
-    const float snap = static_cast<float>(gSuites.getDouble(pSet, kEdgeSnap, time, 0.65));
-    cv::Mat effDepth = refineMatteWithGuide(stable, luma32f, snap);
-
-    // Optional AI People Protection: keeps people crisp & clear while haze fills behind them!
-    if (gSuites.getInt(pSet, kProtectPeople, time, 0) != 0) {
-        InferenceRequest pReq = req;
-        pReq.kind = ModelKind::Panoptic;
-        pReq.panopticTarget = PanopticTarget::People;
-        InferenceOutput pInf = KinemaCore::instance().getOrInfer(rgb32f, luma32f, pReq);
-        if (pInf.ok && !pInf.matte32f.empty()) {
-            cv::Mat ppl = refineMatteWithGuide(pInf.matte32f, luma32f, snap);
-            effDepth = effDepth.mul(1.0f - ppl * 0.92f);
-        }
-    }
-
     CinematicHazeParams hp;
-    hp.depthNear      = static_cast<float>(gSuites.getDouble(pSet, kDepthNear, time, 0.18));
-    hp.depthFar       = static_cast<float>(gSuites.getDouble(pSet, kDepthFar, time, 0.90));
-    hp.hazeDensity    = static_cast<float>(gSuites.getDouble(pSet, kHazeDensity, time, 0.38));
-    hp.sceneScatter   = static_cast<float>(gSuites.getDouble(pSet, kSceneScatter, time, 0.55));
+    hp.exposureEV         = static_cast<float>(gSuites.getDouble(pSet, kExposureEV, time, 0.0));
+    hp.wbTemp             = static_cast<float>(gSuites.getDouble(pSet, kWbTemp, time, 0.0));
+    hp.wbTint             = static_cast<float>(gSuites.getDouble(pSet, kWbTint, time, 0.0));
+    hp.depthNear          = static_cast<float>(gSuites.getDouble(pSet, kDepthNear, time, 0.18));
+    hp.depthFar           = static_cast<float>(gSuites.getDouble(pSet, kDepthFar, time, 0.90));
+    hp.hazeDensity        = static_cast<float>(gSuites.getDouble(pSet, kHazeDensity, time, 0.38));
+    hp.sceneScatter       = static_cast<float>(gSuites.getDouble(pSet, kSceneScatter, time, 0.55));
     gSuites.getRGB(pSet, kHazeColor, time, hp.hazeColor[0], hp.hazeColor[1], hp.hazeColor[2]);
-    hp.contrastSoften = static_cast<float>(gSuites.getDouble(pSet, kContrastSoft, time, 0.25));
-    hp.bgExposureEV   = static_cast<float>(gSuites.getDouble(pSet, kBgExposure, time, -0.25));
-    hp.bloomAmount    = static_cast<float>(gSuites.getDouble(pSet, kBloomAmount, time, 0.55));
-    hp.bloomThresh    = static_cast<float>(gSuites.getDouble(pSet, kBloomThresh, time, 0.68));
-    hp.bloomSpread    = static_cast<float>(gSuites.getDouble(pSet, kBloomSpread, time, 1.0));
+    hp.contrastSoften     = static_cast<float>(gSuites.getDouble(pSet, kContrastSoft, time, 0.25));
+    hp.bgExposureEV       = static_cast<float>(gSuites.getDouble(pSet, kBgExposure, time, -0.25));
+    hp.bloomAmount        = static_cast<float>(gSuites.getDouble(pSet, kBloomAmount, time, 0.55));
+    hp.bloomThresh        = static_cast<float>(gSuites.getDouble(pSet, kBloomThresh, time, 0.68));
+    hp.bloomSpread        = static_cast<float>(gSuites.getDouble(pSet, kBloomSpread, time, 1.0));
     hp.halationAmount     = static_cast<float>(gSuites.getDouble(pSet, kHalation, time, 0.25));
     hp.filmicRolloff      = static_cast<float>(gSuites.getDouble(pSet, kFilmicRoll, time, 0.65));
     hp.mediumFormatPop    = static_cast<float>(gSuites.getDouble(pSet, kMfPop, time, 0.0));
@@ -428,21 +440,106 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
     hp.gateWeave          = static_cast<float>(gSuites.getDouble(pSet, kGateWeave, time, 0.0));
     hp.filmFlicker        = static_cast<float>(gSuites.getDouble(pSet, kFilmFlicker, time, 0.0));
     hp.filmDust           = static_cast<float>(gSuites.getDouble(pSet, kFilmDust, time, 0.0));
-    hp.frameSeed          = req.frameIndex;
     hp.masterMix          = static_cast<float>(gSuites.getDouble(pSet, kMasterMix, time, 1.0));
 
     const int viewMode = std::clamp(gSuites.getInt(pSet, kViewMode, time, 0), 0, 3);
+    InferenceRequest req = readDepthReq(pSet, time);
+    hp.frameSeed = req.frameIndex;
+
+    const uint64_t frameHash = KinemaCore::computeFrameHash(luma32f);
+    auto* instData = getInstData(inst);
+
+    // Zero-AI Fast Path: if depth-dependent Atmosphere & 3D Pop are all 0 (and not viewing Depth),
+    // skip AI depth inference completely so Exposure + WB + Bloom + Halation + Analog Film run at pure real-time!
+    const bool needsDepth = (viewMode == 1) ||
+                            (hp.hazeDensity > 0.001f) ||
+                            (std::fabs(hp.bgExposureEV) > 0.001f) ||
+                            (hp.contrastSoften > 0.001f) ||
+                            (hp.mediumFormatPop > 0.001f);
+
+    cv::Mat effDepth;
+    if (needsDepth) {
+        const float tempS = static_cast<float>(gSuites.getDouble(pSet, kTemporal, time, 0.35));
+        const float snap  = static_cast<float>(gSuites.getDouble(pSet, kEdgeSnap, time, 0.65));
+        const int protectPpl = (gSuites.getInt(pSet, kProtectPeople, time, 0) != 0) ? 1 : 0;
+        const int tempQ = static_cast<int>(std::lround(tempS * 100.0f));
+        const int snapQ = static_cast<int>(std::lround(snap * 100.0f));
+        const std::string resolved = KinemaCore::resolveModelPath(req.kind, req.modelsDir, req.customModelFile);
+        const std::string sig = KinemaCore::buildSignature(req, resolved);
+
+        bool hitDepth = false;
+        if (instData) {
+            std::lock_guard<std::mutex> lk(instData->mtx);
+            if (!instData->cachedEffDepth.empty() &&
+                instData->depthFrameIdx == req.frameIndex &&
+                instData->depthFrameHash == frameHash &&
+                instData->depthW == w && instData->depthH == h &&
+                instData->depthSig == sig &&
+                instData->depthTempQ == tempQ &&
+                instData->depthSnapQ == snapQ &&
+                instData->depthProtectPpl == protectPpl) {
+                effDepth = instData->cachedEffDepth;
+                hitDepth = true;
+            }
+        }
+
+        if (!hitDepth) {
+            InferenceOutput inf = KinemaCore::instance().getOrInfer(rgb32f, luma32f, req);
+            if (!inf.ok || inf.matte32f.empty()) {
+                // Fall back cleanly to non-depth optics (Exposure/WB/Bloom/Halation/Film) if AI unavailable
+                effDepth.release();
+            } else {
+                cv::Mat stable = KinemaCore::instance().temporalBlendCached(req, sig, req.frameIndex, inf.matte32f, tempS);
+                effDepth = refineMatteWithGuide(stable, luma32f, snap);
+
+                if (protectPpl) {
+                    InferenceRequest pReq = req;
+                    pReq.kind = ModelKind::Panoptic;
+                    pReq.panopticTarget = PanopticTarget::People;
+                    InferenceOutput pInf = KinemaCore::instance().getOrInfer(rgb32f, luma32f, pReq);
+                    if (pInf.ok && !pInf.matte32f.empty()) {
+                        cv::Mat ppl = refineMatteWithGuide(pInf.matte32f, luma32f, snap);
+                        effDepth = effDepth.mul(1.0f - ppl * 0.92f);
+                    }
+                }
+
+                if (instData) {
+                    std::lock_guard<std::mutex> lk(instData->mtx);
+                    instData->depthFrameIdx   = req.frameIndex;
+                    instData->depthFrameHash  = frameHash;
+                    instData->depthW          = w;
+                    instData->depthH          = h;
+                    instData->depthSig        = sig;
+                    instData->depthTempQ      = tempQ;
+                    instData->depthSnapQ      = snapQ;
+                    instData->depthProtectPpl = protectPpl;
+                    instData->cachedEffDepth  = effDepth;
+                }
+            }
+        }
+    }
+
     cv::Mat outRgb, bloomOnly;
 
     if (viewMode == 1) {
         outRgb.create(h, w, CV_32FC3);
-        for (int y = 0; y < h; ++y) {
-            const float* d = effDepth.ptr<float>(y);
-            cv::Vec3f* o = outRgb.ptr<cv::Vec3f>(y);
-            for (int x = 0; x < w; ++x) o[x] = cv::Vec3f(d[x], d[x], d[x]);
+        if (!effDepth.empty()) {
+            for (int y = 0; y < h; ++y) {
+                const float* d = effDepth.ptr<float>(y);
+                cv::Vec3f* o = outRgb.ptr<cv::Vec3f>(y);
+                for (int x = 0; x < w; ++x) o[x] = cv::Vec3f(d[x], d[x], d[x]);
+            }
+        } else {
+            outRgb.setTo(cv::Scalar(0.0f, 0.0f, 0.0f));
         }
     } else {
-        outRgb = renderCinematicHaze(rgb32f, effDepth, hp, (viewMode == 2) ? &bloomOnly : nullptr);
+        if (instData) {
+            std::lock_guard<std::mutex> lk(instData->mtx);
+            outRgb = renderCinematicHaze(rgb32f, effDepth, hp, (viewMode == 2) ? &bloomOnly : nullptr,
+                                         &instData->hazeCache, frameHash);
+        } else {
+            outRgb = renderCinematicHaze(rgb32f, effDepth, hp, (viewMode == 2) ? &bloomOnly : nullptr);
+        }
         if (viewMode == 2) outRgb = bloomOnly;
         else if (viewMode == 3) {
             const int midX = w / 2;
@@ -470,8 +567,21 @@ OfxStatus pluginMain(const char* action, const void* handle,
     if (std::strcmp(action, kOfxActionUnload) == 0) return kOfxStatOK;
     if (std::strcmp(action, kOfxActionDescribe) == 0) return onDescribe(eff);
     if (std::strcmp(action, kOfxImageEffectActionDescribeInContext) == 0) return onDescribeInContext(eff);
-    if (std::strcmp(action, kOfxActionCreateInstance) == 0) return kOfxStatOK;
-    if (std::strcmp(action, kOfxActionDestroyInstance) == 0) return kOfxStatOK;
+    if (std::strcmp(action, kOfxActionCreateInstance) == 0) {
+        auto* d = new LookInstanceData();
+        OfxPropertySetHandle props = nullptr;
+        if (gSuites.effect->getPropertySet(eff, &props) == kOfxStatOK && props)
+            gSuites.prop->propSetPointer(props, kOfxPropInstanceData, 0, d);
+        else delete d;
+        return kOfxStatOK;
+    }
+    if (std::strcmp(action, kOfxActionDestroyInstance) == 0) {
+        delete getInstData(eff);
+        OfxPropertySetHandle props = nullptr;
+        if (gSuites.effect->getPropertySet(eff, &props) == kOfxStatOK && props)
+            gSuites.prop->propSetPointer(props, kOfxPropInstanceData, 0, nullptr);
+        return kOfxStatOK;
+    }
     if (std::strcmp(action, kOfxImageEffectActionGetFramesNeeded) == 0)
         return handleGetFramesNeededSingle(gSuites, inArgs, outArgs);
     if (std::strcmp(action, kOfxActionInstanceChanged) == 0) return onInstanceChanged(eff, inArgs);

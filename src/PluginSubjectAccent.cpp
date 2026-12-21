@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 
 namespace fs = std::filesystem;
 
@@ -15,6 +16,24 @@ namespace kinema {
 namespace {
 
 static HostSuites gSuites;
+
+struct AccentInstanceData {
+    std::mutex mtx;
+    int      frameIdx = -999999;
+    uint64_t frameHash = 0;
+    int      w = 0, h = 0;
+    std::string sig;
+    int      tempQ = -1, snapQ = -1, splitQ = -1, chokeQ = -1, feathQ = -1;
+    cv::Mat  subMatte;
+};
+
+AccentInstanceData* getAccentInst(OfxImageEffectHandle inst) {
+    OfxPropertySetHandle props = nullptr;
+    if (gSuites.effect->getPropertySet(inst, &props) != kOfxStatOK || !props) return nullptr;
+    void* ptr = nullptr;
+    gSuites.prop->propGetPointer(props, kOfxPropInstanceData, 0, &ptr);
+    return static_cast<AccentInstanceData*>(ptr);
+}
 
 constexpr const char* kName      = "Kinema Subject Accent";
 constexpr const char* kShortName = "KinemaAccent";
@@ -317,33 +336,66 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
     ofxToFloatFrames(static_cast<const uint8_t*>(srcPtr), srcRB, pd, w, h, flipY, rgb32f, luma32f, alpha32f);
 
     InferenceRequest req = readReq(pSet, time);
-    InferenceOutput inf = KinemaCore::instance().getOrInfer(rgb32f, luma32f, req);
-    if (!inf.ok || inf.matte32f.empty()) {
-        copyOfxPassThrough(static_cast<const uint8_t*>(srcPtr), srcRB, static_cast<uint8_t*>(dstPtr), dstRB, pd, w, h);
-        gSuites.effect->clipReleaseImage(srcImg);
-        gSuites.effect->clipReleaseImage(dstImg);
-        return kOfxStatOK;
-    }
-
     const std::string resolved = KinemaCore::resolveModelPath(req.kind, req.modelsDir, req.customModelFile);
     const std::string sig = KinemaCore::buildSignature(req, resolved);
     const float tempS = static_cast<float>(gSuites.getDouble(pSet, kTemporal, time, 0.35));
-    cv::Mat stable = KinemaCore::instance().temporalBlendCached(req, sig, req.frameIndex, inf.matte32f, tempS);
+    const float snap  = static_cast<float>(gSuites.getDouble(pSet, kEdgeSnap, time, 0.65));
+    const float split = static_cast<float>(gSuites.getDouble(pSet, kDepthCutoff, time, 0.45));
+    const float choke = static_cast<float>(gSuites.getDouble(pSet, kChoke, time, 0.0));
+    const float feath = static_cast<float>(gSuites.getDouble(pSet, kFeather, time, 5.0));
 
-    const float snap = static_cast<float>(gSuites.getDouble(pSet, kEdgeSnap, time, 0.65));
-    cv::Mat refined = refineMatteWithGuide(stable, luma32f, snap);
+    const int tempQ  = static_cast<int>(std::lround(tempS * 100.0f));
+    const int snapQ  = static_cast<int>(std::lround(snap * 100.0f));
+    const int splitQ = static_cast<int>(std::lround(split * 200.0f));
+    const int chokeQ = static_cast<int>(std::lround(choke * 20.0f));
+    const int feathQ = static_cast<int>(std::lround(feath * 20.0f));
+    const uint64_t fHash = KinemaCore::computeFrameHash(luma32f);
 
-    MatteShapeParams sp;
-    if (req.kind == ModelKind::Depth) {
-        // Near = Subject (1.0), Far = Background (0.0) with smooth organic depth ramp
-        float split = static_cast<float>(gSuites.getDouble(pSet, kDepthCutoff, time, 0.45));
-        sp.nearCut = std::max(0.0f, split - 0.22f);
-        sp.farCut  = std::min(1.0f, split + 0.22f);
-        sp.invert  = true;
+    auto* aInst = getAccentInst(inst);
+    cv::Mat subMatte;
+    bool hitMatte = false;
+    if (aInst) {
+        std::lock_guard<std::mutex> lk(aInst->mtx);
+        if (!aInst->subMatte.empty() &&
+            aInst->frameIdx == req.frameIndex && aInst->frameHash == fHash &&
+            aInst->w == w && aInst->h == h && aInst->sig == sig &&
+            aInst->tempQ == tempQ && aInst->snapQ == snapQ &&
+            aInst->splitQ == splitQ && aInst->chokeQ == chokeQ && aInst->feathQ == feathQ) {
+            subMatte = aInst->subMatte;
+            hitMatte = true;
+        }
     }
-    sp.choke   = static_cast<float>(gSuites.getDouble(pSet, kChoke, time, 0.0));
-    sp.feather = static_cast<float>(gSuites.getDouble(pSet, kFeather, time, 5.0));
-    cv::Mat subMatte = shapeMatte(refined, sp);
+
+    if (!hitMatte) {
+        InferenceOutput inf = KinemaCore::instance().getOrInfer(rgb32f, luma32f, req);
+        if (!inf.ok || inf.matte32f.empty()) {
+            copyOfxPassThrough(static_cast<const uint8_t*>(srcPtr), srcRB, static_cast<uint8_t*>(dstPtr), dstRB, pd, w, h);
+            gSuites.effect->clipReleaseImage(srcImg);
+            gSuites.effect->clipReleaseImage(dstImg);
+            return kOfxStatOK;
+        }
+        cv::Mat stable = KinemaCore::instance().temporalBlendCached(req, sig, req.frameIndex, inf.matte32f, tempS);
+        cv::Mat refined = refineMatteWithGuide(stable, luma32f, snap);
+
+        MatteShapeParams sp;
+        if (req.kind == ModelKind::Depth) {
+            sp.nearCut = std::max(0.0f, split - 0.22f);
+            sp.farCut  = std::min(1.0f, split + 0.22f);
+            sp.invert  = true;
+        }
+        sp.choke   = choke;
+        sp.feather = feath;
+        subMatte = shapeMatte(refined, sp);
+
+        if (aInst) {
+            std::lock_guard<std::mutex> lk(aInst->mtx);
+            aInst->frameIdx = req.frameIndex; aInst->frameHash = fHash;
+            aInst->w = w; aInst->h = h; aInst->sig = sig;
+            aInst->tempQ = tempQ; aInst->snapQ = snapQ;
+            aInst->splitQ = splitQ; aInst->chokeQ = chokeQ; aInst->feathQ = feathQ;
+            aInst->subMatte = subMatte;
+        }
+    }
 
     const int viewMode = std::clamp(gSuites.getInt(pSet, kViewMode, time, 0), 0, 2);
     cv::Mat outRgb;
@@ -398,8 +450,21 @@ OfxStatus pluginMain(const char* action, const void* handle,
     if (std::strcmp(action, kOfxActionUnload) == 0) return kOfxStatOK;
     if (std::strcmp(action, kOfxActionDescribe) == 0) return onDescribe(eff);
     if (std::strcmp(action, kOfxImageEffectActionDescribeInContext) == 0) return onDescribeInContext(eff);
-    if (std::strcmp(action, kOfxActionCreateInstance) == 0) return kOfxStatOK;
-    if (std::strcmp(action, kOfxActionDestroyInstance) == 0) return kOfxStatOK;
+    if (std::strcmp(action, kOfxActionCreateInstance) == 0) {
+        auto* d = new AccentInstanceData();
+        OfxPropertySetHandle props = nullptr;
+        if (gSuites.effect->getPropertySet(eff, &props) == kOfxStatOK && props)
+            gSuites.prop->propSetPointer(props, kOfxPropInstanceData, 0, d);
+        else delete d;
+        return kOfxStatOK;
+    }
+    if (std::strcmp(action, kOfxActionDestroyInstance) == 0) {
+        delete getAccentInst(eff);
+        OfxPropertySetHandle props = nullptr;
+        if (gSuites.effect->getPropertySet(eff, &props) == kOfxStatOK && props)
+            gSuites.prop->propSetPointer(props, kOfxPropInstanceData, 0, nullptr);
+        return kOfxStatOK;
+    }
     if (std::strcmp(action, kOfxImageEffectActionGetFramesNeeded) == 0)
         return handleGetFramesNeededSingle(gSuites, inArgs, outArgs);
     if (std::strcmp(action, kOfxActionInstanceChanged) == 0) return onInstanceChanged(eff, inArgs);

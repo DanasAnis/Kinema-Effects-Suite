@@ -56,12 +56,18 @@ struct Relight3DParams {
 // Compute 3D unit surface normal map (CV_32FC3 in [-1..+1]) from AI depth map.
 cv::Mat computeDepthNormals(const cv::Mat& depth32f, float normalStrength, float smoothPx);
 
-// Render 3D relighting; optionally outputs light contribution map if outLightOnly != nullptr.
+// Render 3D relighting; optionally accepts precomputed normals & outputs light/normals maps.
 cv::Mat renderRelight3D(const cv::Mat& rgb32f, const cv::Mat& depth32f, const Relight3DParams& p,
-                        cv::Mat* outNormalsVis = nullptr, cv::Mat* outLightOnly = nullptr);
+                        cv::Mat* outNormalsVis = nullptr, cv::Mat* outLightOnly = nullptr,
+                        const cv::Mat* precomputedNormals = nullptr);
 
-// --- 3. AI Cinematic Haze & Filmic Halation ---
+// --- 3. AI Cinematic Haze, Filmic Exposure/White Balance, Medium Format & Analog Film ---
 struct CinematicHazeParams {
+    // Filmic Cinema Exposure & White Balance (highlight-safe Möbius exposure + CTO/CTB printer lights)
+    float exposureEV = 0.0f;        // [-2.5..+2.5] highlight-safe filmic exposure (lifts shadows & balances mids without blowing highlights)
+    float wbTemp = 0.0f;            // [-1..+1] -1 = cool CTB tungsten/moonlight, +1 = warm CTO golden cinema
+    float wbTint = 0.0f;            // [-1..+1] -1 = film green, +1 = rosy magenta
+
     float depthNear = 0.15f;        // [0..1] clear foreground zone
     float depthFar = 0.90f;         // [0.05..1.5] full haze depth
     float hazeDensity = 0.38f;      // [0..1] Beer-Lambert optical density
@@ -96,7 +102,23 @@ struct CinematicHazeParams {
     float masterMix = 1.0f;
 };
 
+// Optional per-instance cache so dragging Look sliders reuses Bloom Pyramid, MF Low-Pass & Grain in 0ms!
+struct CinematicHazeCache {
+    uint64_t bloomKey = 0;
+    int bloomW = 0, bloomH = 0;
+    cv::Mat gTight, gMed, gWide;
+
+    uint64_t mfKey = 0;
+    int mfW = 0, mfH = 0;
+    cv::Mat mfLowPass;
+
+    uint64_t grainKey = 0;
+    int grainW = 0, grainH = 0;
+    cv::Mat grainField;
+};
+
 cv::Mat renderCinematicHaze(const cv::Mat& rgb32f, const cv::Mat& effectiveDepth32f,
-                            const CinematicHazeParams& p, cv::Mat* outBloomOnly = nullptr);
+                            const CinematicHazeParams& p, cv::Mat* outBloomOnly = nullptr,
+                            CinematicHazeCache* cache = nullptr, uint64_t frameHash = 0);
 
 } // namespace kinema

@@ -148,15 +148,41 @@ std::string KinemaCore::defaultBakeDir() {
 }
 
 std::string KinemaCore::resolveModelPath(ModelKind kind, const std::string& modelsDir, const std::string& customFile) {
+    // Fast in-memory cache (5s TTL) eliminates filesystem directory scans on every slider drag!
+    struct ResolveCacheEntry {
+        std::string resolved;
+        std::chrono::steady_clock::time_point ts;
+    };
+    static std::mutex sResolveMtx;
+    static std::unordered_map<std::string, ResolveCacheEntry> sResolveCache;
+
+    const std::string cacheKey = std::to_string(static_cast<int>(kind)) + "|" + modelsDir + "|" + customFile;
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lk(sResolveMtx);
+        auto it = sResolveCache.find(cacheKey);
+        if (it != sResolveCache.end() &&
+            std::chrono::duration_cast<std::chrono::seconds>(now - it->second.ts).count() < 5) {
+            return it->second.resolved;
+        }
+    }
+
+    auto storeAndReturn = [&](const std::string& result) -> std::string {
+        std::lock_guard<std::mutex> lk(sResolveMtx);
+        if (sResolveCache.size() > 64) sResolveCache.clear();
+        sResolveCache[cacheKey] = ResolveCacheEntry{result, now};
+        return result;
+    };
+
     std::error_code ec;
     const std::string expFile = expandHome(customFile);
     if (!expFile.empty() && fs::is_regular_file(expFile, ec)) {
-        return expFile;
+        return storeAndReturn(expFile);
     }
 
     std::string dir = expandHome(modelsDir);
     if (dir.empty() || !fs::is_directory(dir, ec)) dir = defaultModelsDir();
-    if (dir.empty() || !fs::is_directory(dir, ec)) return {};
+    if (dir.empty() || !fs::is_directory(dir, ec)) return storeAndReturn({});
 
     std::vector<fs::path> onnxFiles;
     auto scan = [&](const fs::path& d, int depth, auto&& self) -> void {
@@ -173,7 +199,7 @@ std::string KinemaCore::resolveModelPath(ModelKind kind, const std::string& mode
         }
     };
     scan(fs::path(dir), 0, scan);
-    if (onnxFiles.empty()) return {};
+    if (onnxFiles.empty()) return storeAndReturn({});
 
     auto score = [&](const fs::path& p) -> int {
         const std::string f = toLowerAscii(p.string());
@@ -209,7 +235,7 @@ std::string KinemaCore::resolveModelPath(ModelKind kind, const std::string& mode
             best = p;
         }
     }
-    return bestScore > 0 ? best.string() : std::string{};
+    return storeAndReturn(bestScore > 0 ? best.string() : std::string{});
 }
 
 std::string KinemaCore::openLinuxPicker(bool pickDirectory, const std::string& startDir) {
@@ -344,18 +370,23 @@ std::string KinemaCore::openLinuxFileDialog(const std::string& title, const std:
 
 uint64_t KinemaCore::computeFrameHash(const cv::Mat& luma32f) {
     if (luma32f.empty()) return 0;
-    cv::Mat tiny;
-    cv::resize(luma32f, tiny, cv::Size(16, 16), 0.0, 0.0, cv::INTER_AREA);
+    // O(1) strided 16x16 grid hash (256 reads total -> ~0.001ms even at 4K/8K, vs scanning millions of pixels!)
+    const int w = luma32f.cols;
+    const int h = luma32f.rows;
     uint8_t quant[256];
-    const float* p = tiny.ptr<float>(0);
-    for (int i = 0; i < 256; ++i) {
-        // Quantize to 6 bits so minor float rounding doesn't bust cache across nodes
-        int v = static_cast<int>(std::lround(std::max(0.0f, std::min(1.0f, p[i])) * 63.0f));
-        quant[i] = static_cast<uint8_t>(v);
+    for (int gy = 0; gy < 16; ++gy) {
+        const int y = (gy * h + h / 2) / 16;
+        const float* row = luma32f.ptr<float>(std::min(h - 1, y));
+        for (int gx = 0; gx < 16; ++gx) {
+            const int x = (gx * w + w / 2) / 16;
+            float val = row[std::min(w - 1, x)];
+            int v = static_cast<int>(std::max(0.0f, std::min(1.0f, val)) * 63.0f + 0.5f);
+            quant[gy * 16 + gx] = static_cast<uint8_t>(v);
+        }
     }
-    uint64_t h = fnv1a64(quant, sizeof(quant));
-    int dims[2] = {luma32f.cols, luma32f.rows};
-    return fnv1a64(dims, sizeof(dims), h);
+    uint64_t hVal = fnv1a64(quant, sizeof(quant));
+    int dims[2] = {w, h};
+    return fnv1a64(dims, sizeof(dims), hVal);
 }
 
 std::string KinemaCore::buildSignature(const InferenceRequest& req, const std::string& resolvedPath) {

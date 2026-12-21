@@ -24,6 +24,14 @@ struct DofInstanceData {
     int lastFrame = -999999;
     float smoothedFocus = 0.35f;
     bool hasFocus = false;
+
+    // Instant refined depth cache (0ms Guided Filter + Temporal Blend on Focus/Aperture slider drags!)
+    int      depthFrameIdx = -999999;
+    uint64_t depthFrameHash = 0;
+    int      depthW = 0, depthH = 0;
+    std::string depthSig;
+    int      depthTempQ = -1, depthSnapQ = -1;
+    cv::Mat  cachedDepthMap;
 };
 
 DofInstanceData* getDofInst(OfxImageEffectHandle eff) {
@@ -338,22 +346,47 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
     ofxToFloatFrames(static_cast<const uint8_t*>(srcPtr), srcRB, pd, w, h, flipY, rgb32f, luma32f, alpha32f);
 
     InferenceRequest req = readDepthRequest(pSet, time);
-    InferenceOutput inf = KinemaCore::instance().getOrInfer(rgb32f, luma32f, req);
-
-    if (!inf.ok || inf.matte32f.empty()) {
-        copyOfxPassThrough(static_cast<const uint8_t*>(srcPtr), srcRB, static_cast<uint8_t*>(dstPtr), dstRB, pd, w, h);
-        gSuites.effect->clipReleaseImage(srcImg);
-        gSuites.effect->clipReleaseImage(dstImg);
-        return kOfxStatOK;
-    }
-
     const std::string resolved = KinemaCore::resolveModelPath(req.kind, req.modelsDir, req.customModelFile);
     const std::string sig = KinemaCore::buildSignature(req, resolved);
     const float tempS = static_cast<float>(gSuites.getDouble(pSet, kTemporal, time, 0.35));
-    cv::Mat stableDepth = KinemaCore::instance().temporalBlendCached(req, sig, req.frameIndex, inf.matte32f, tempS);
+    const float snap  = static_cast<float>(gSuites.getDouble(pSet, kEdgeSnap, time, 0.65));
+    const int tempQ = static_cast<int>(std::lround(tempS * 100.0f));
+    const int snapQ = static_cast<int>(std::lround(snap * 100.0f));
+    const uint64_t fHash = KinemaCore::computeFrameHash(luma32f);
 
-    const float snap = static_cast<float>(gSuites.getDouble(pSet, kEdgeSnap, time, 0.65));
-    cv::Mat depthMap = refineMatteWithGuide(stableDepth, luma32f, snap);
+    DofInstanceData* dInst = getDofInst(inst);
+    cv::Mat depthMap;
+    bool hitDepth = false;
+    if (dInst) {
+        std::lock_guard<std::mutex> lk(dInst->mtx);
+        if (!dInst->cachedDepthMap.empty() &&
+            dInst->depthFrameIdx == req.frameIndex && dInst->depthFrameHash == fHash &&
+            dInst->depthW == w && dInst->depthH == h && dInst->depthSig == sig &&
+            dInst->depthTempQ == tempQ && dInst->depthSnapQ == snapQ) {
+            depthMap = dInst->cachedDepthMap;
+            hitDepth = true;
+        }
+    }
+    if (!hitDepth) {
+        InferenceOutput inf = KinemaCore::instance().getOrInfer(rgb32f, luma32f, req);
+        if (!inf.ok || inf.matte32f.empty()) {
+            copyOfxPassThrough(static_cast<const uint8_t*>(srcPtr), srcRB, static_cast<uint8_t*>(dstPtr), dstRB, pd, w, h);
+            gSuites.effect->clipReleaseImage(srcImg);
+            gSuites.effect->clipReleaseImage(dstImg);
+            return kOfxStatOK;
+        }
+        cv::Mat stableDepth = KinemaCore::instance().temporalBlendCached(req, sig, req.frameIndex, inf.matte32f, tempS);
+        depthMap = refineMatteWithGuide(stableDepth, luma32f, snap);
+        if (dInst) {
+            std::lock_guard<std::mutex> lk(dInst->mtx);
+            dInst->depthFrameIdx = req.frameIndex;
+            dInst->depthFrameHash = fHash;
+            dInst->depthW = w; dInst->depthH = h;
+            dInst->depthSig = sig;
+            dInst->depthTempQ = tempQ; dInst->depthSnapQ = snapQ;
+            dInst->cachedDepthMap = depthMap;
+        }
+    }
 
     LensDofParams dp;
     const int focusMode = gSuites.getInt(pSet, kFocusMode, time, 0);
