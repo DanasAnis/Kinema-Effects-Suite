@@ -4,7 +4,7 @@ extern "C" {
 
 __attribute__((visibility("default")))
 int OfxGetNumberOfPlugins(void) {
-    return 9;
+    return 10;
 }
 
 __attribute__((visibility("default")))
@@ -19,6 +19,7 @@ OfxPlugin* OfxGetPlugin(int nth) {
         case 6: return kinema::getColorPunchPlugin();
         case 7: return kinema::getColorCheckerPlugin();
         case 8: return kinema::getStudioPlugin();
+        case 9: return kinema::getBeautyPlugin();
         default: return nullptr;
     }
 }

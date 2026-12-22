@@ -233,6 +233,17 @@ std::string KinemaCore::resolveModelPath(ModelKind kind, const std::string& mode
             if (f.find("eomt") != std::string::npos) return 75;
             return 0;
         }
+        if (kind == ModelKind::FaceDetect) {
+            if (f.find("yunet") != std::string::npos) return 120;
+            if (f.find("face_detect") != std::string::npos || f.find("facedetect") != std::string::npos) return 100;
+            return 0;
+        }
+        if (kind == ModelKind::FaceLandmarks) {
+            if (f.find("face_landmarks") != std::string::npos || f.find("facemesh") != std::string::npos ||
+                f.find("face_mesh") != std::string::npos) return 120;
+            if (f.find("mediapipe") != std::string::npos && f.find("face") != std::string::npos) return 100;
+            return 0;
+        }
         // Panoptic
         if (f.find("eomt") != std::string::npos && f.find("panoptic") != std::string::npos) return 100;
         if (f.find("panoptic") != std::string::npos) return 85;
@@ -563,9 +574,9 @@ KinemaCore::LoadedSession* KinemaCore::getOrCreateSessionLocked(
         }
     }
 
-    // Keep up to 4 warm sessions simultaneously (e.g. Depth + Panoptic + Subject + Fast Depth)
-    // so multi-effect timelines never evict & cold-reload a 1.3 GB model mid-export!
-    while (sessions_.size() >= 4) {
+    // Keep up to 6 warm sessions simultaneously (e.g. Depth + RVM + YuNet + FaceMesh + Panoptic + Subject)
+    // so multi-effect timelines never evict & cold-reload models mid-export!
+    while (sessions_.size() >= 6) {
         releaseSessionObjLocked(sessions_.back());
         sessions_.pop_back();
     }
@@ -593,9 +604,15 @@ KinemaCore::LoadedSession* KinemaCore::getOrCreateSessionLocked(
 
     // Build ordered backend preference list.
     // Note: ORT WebGPU EP has a known dynamic-Resize/ConvGRU bug on RVM that produces blank masks,
-    // while RVM FP32 runs in ~22ms natively on CPU (and ~6ms on CUDA) with exact recurrent quality.
-    const bool isRvmModel = (toLowerAscii(modelPath).find("rvm") != std::string::npos);
-    const bool allowWebGpu = hasWebGPU_ && !isRvmModel;
+    // and tiny face models (YuNet 228KB / FaceMesh 2.4MB) run in ~2-5ms natively on CUDA or CPU
+    // without WebGPU shader compilation overhead.
+    const std::string lowPath = toLowerAscii(modelPath);
+    const bool isRvmModel = (lowPath.find("rvm") != std::string::npos);
+    const bool isTinyFaceModel = (lowPath.find("yunet") != std::string::npos ||
+                                  lowPath.find("face_landmarks") != std::string::npos ||
+                                  lowPath.find("face_mesh") != std::string::npos ||
+                                  lowPath.find("facemesh") != std::string::npos);
+    const bool allowWebGpu = hasWebGPU_ && !isRvmModel && !isTinyFaceModel;
     std::vector<std::pair<const char*, std::string>> order;
     if (backend == ComputeBackend::AutoBest) {
         if (hasCuda_) order.push_back({"CUDA", "CUDA (NVIDIA GPU)"});
@@ -1498,6 +1515,12 @@ void KinemaCore::clearCache(bool alsoClearDisk) {
         std::lock_guard<std::mutex> lk(temporalMutex_);
         temporalStates_.clear();
     }
+    {
+        std::lock_guard<std::mutex> lk(faceCacheMutex_);
+        faceLru_.clear();
+        faceMap_.clear();
+        faceTrack_ = FaceTrackState{};
+    }
     if (alsoClearDisk) {
         std::error_code ec;
         fs::remove_all(diskCacheDir(), ec);
@@ -1934,6 +1957,602 @@ cv::Mat KinemaCore::temporalBlendCached(const InferenceRequest& req, const std::
             wSum += w2;
         }
         dst[i] = acc / wSum;
+    }
+    return out;
+}
+
+// =========================================================================
+// Anatomical 468-Point Face Beauty Mask Engine (YuNet + MediaPipe FaceMesh)
+// =========================================================================
+namespace {
+
+struct DetectedFaceBox {
+    float x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+    float score = 0;
+    cv::Point2f eye0, eye1;
+};
+
+static float boxIoU(const DetectedFaceBox& a, const DetectedFaceBox& b) {
+    float ix1 = std::max(a.x1, b.x1);
+    float iy1 = std::max(a.y1, b.y1);
+    float ix2 = std::min(a.x2, b.x2);
+    float iy2 = std::min(a.y2, b.y2);
+    float iw = std::max(0.0f, ix2 - ix1);
+    float ih = std::max(0.0f, iy2 - iy1);
+    float inter = iw * ih;
+    float ua = std::max(0.0f, a.x2 - a.x1) * std::max(0.0f, a.y2 - a.y1);
+    float ub = std::max(0.0f, b.x2 - b.x1) * std::max(0.0f, b.y2 - b.y1);
+    return (ua + ub - inter > 1e-6f) ? (inter / (ua + ub - inter)) : 0.0f;
+}
+
+static inline float smoothstepFace(float e0, float e1, float x) {
+    float t = std::max(0.0f, std::min(1.0f, (x - e0) / std::max(1e-6f, e1 - e0)));
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// Rasterize anatomical Feature-Exclusion (R), Under-Eye Crescent (G), and Face-Oval (B) masks
+static cv::Mat rasterizeFaceBeautyMasks(int maskW, int maskH,
+                                        const std::vector<std::vector<cv::Point2f>>& facesNormPts) {
+    cv::Mat chR(maskH, maskW, CV_32FC1, cv::Scalar(1.0f)); // 1.0 = retouch allowed, 0.0 = strict feature exclusion
+    cv::Mat chG(maskH, maskW, CV_32FC1, cv::Scalar(0.0f)); // 1.0 = exact anatomical under-eye crescents ONLY
+    cv::Mat chB(maskH, maskW, CV_32FC1, cv::Scalar(0.0f)); // 1.0 = face oval zone
+
+    if (facesNormPts.empty()) {
+        cv::Mat out;
+        std::vector<cv::Mat> chs = {chR, chG, chB};
+        cv::merge(chs, out);
+        return out;
+    }
+
+    // Standard MediaPipe 468-point anatomical contours
+    static constexpr int kFaceOval[] = {
+        10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288,
+        397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136,
+        172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109
+    };
+    static constexpr int kLeftEye[] = {
+        33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7
+    };
+    static constexpr int kRightEye[] = {
+        362, 398, 384, 385, 386, 387, 388, 466, 263, 249, 390, 373, 374, 380, 381, 382
+    };
+    // Upper eyelid & orbit crease (protects upper lid fold + upper lashes completely!)
+    static constexpr int kLeftUpperLid[] = {
+        33, 246, 161, 160, 159, 158, 157, 173, 133, 189, 221, 222, 223, 224, 225, 113
+    };
+    static constexpr int kRightUpperLid[] = {
+        362, 398, 384, 385, 386, 387, 388, 466, 263, 342, 445, 444, 443, 442, 441, 413
+    };
+    static constexpr int kLeftBrow[] = {
+        70, 63, 105, 66, 107, 55, 65, 52, 53, 46
+    };
+    static constexpr int kRightBrow[] = {
+        300, 293, 334, 296, 336, 285, 295, 282, 283, 276
+    };
+    static constexpr int kOuterLips[] = {
+        61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146
+    };
+    // Exact anatomical infraorbital under-eye crescent rings:
+    // Upper arc sits immediately BELOW the lower lash line; lower arc tracks the orbital bag / tear-trough rim!
+    static constexpr int kLeftUnderEyeTop[] = { 243, 112, 26, 22, 23, 24, 110, 25, 130 };
+    static constexpr int kLeftUnderEyeBot[] = { 111, 117, 118, 119, 120, 121, 128, 245 };
+    static constexpr int kRightUnderEyeTop[] = { 463, 341, 256, 252, 253, 254, 339, 255, 359 };
+    static constexpr int kRightUnderEyeBot[] = { 340, 346, 347, 348, 349, 350, 357, 465 };
+
+    for (const auto& pts : facesNormPts) {
+        if (pts.size() < 468) continue;
+        auto toPx = [&](int idx) -> cv::Point2f {
+            return cv::Point2f(pts[idx].x * static_cast<float>(maskW),
+                               pts[idx].y * static_cast<float>(maskH));
+        };
+
+        // Scale-invariant anatomical yardstick: inter-ocular center distance in mask pixels
+        cv::Point2f lEyeC = 0.5f * (toPx(33) + toPx(133));
+        cv::Point2f rEyeC = 0.5f * (toPx(362) + toPx(263));
+        cv::Point2f eyeAxis = rEyeC - lEyeC;
+        float eyeDist = std::max(8.0f, std::hypot(eyeAxis.x, eyeAxis.y));
+        // Face-down unit vector (perpendicular to eye line, pointing toward chin — handles tilted heads!)
+        cv::Point2f faceDown(-eyeAxis.y / eyeDist, eyeAxis.x / eyeDist);
+        if (faceDown.y < 0.0f) faceDown = -faceDown;
+
+        // 1. Face Oval (chB)
+        cv::Mat faceOv(maskH, maskW, CV_32FC1, cv::Scalar(0.0f));
+        {
+            std::vector<cv::Point> poly;
+            poly.reserve(sizeof(kFaceOval) / sizeof(int));
+            for (int idx : kFaceOval) {
+                cv::Point2f p = toPx(idx);
+                poly.emplace_back(static_cast<int>(std::lround(p.x)), static_cast<int>(std::lround(p.y)));
+            }
+            cv::fillPoly(faceOv, std::vector<std::vector<cv::Point>>{poly}, cv::Scalar(1.0f), cv::LINE_AA);
+            float sigOv = std::max(1.5f, std::min(10.0f, eyeDist * 0.065f));
+            cv::GaussianBlur(faceOv, faceOv, cv::Size(0, 0), sigOv, sigOv, cv::BORDER_REPLICATE);
+            chB = cv::max(chB, faceOv);
+        }
+
+        // 2. Strict Feature Exclusion (eyes + lids + lashes + eyebrows + lips + nostrils)
+        cv::Mat excl(maskH, maskW, CV_32FC1, cv::Scalar(0.0f));
+        auto fillExpandedEye = [&](const int* idxs, int n, const int* upIdxs, int nUp) {
+            cv::Point2f c(0, 0);
+            for (int i = 0; i < n; ++i) c += toPx(idxs[i]);
+            c *= (1.0f / static_cast<float>(n));
+            // Measure eye height & enforce minimum height even when subject blinks!
+            float minProj = 1e9f, maxProj = -1e9f;
+            for (int i = 0; i < n; ++i) {
+                cv::Point2f d = toPx(idxs[i]) - c;
+                float py = d.x * faceDown.x + d.y * faceDown.y;
+                minProj = std::min(minProj, py);
+                maxProj = std::max(maxProj, py);
+            }
+            float eyeH = std::max(maxProj - minProj, eyeDist * 0.14f);
+            std::vector<cv::Point> poly;
+            poly.reserve(n);
+            for (int i = 0; i < n; ++i) {
+                cv::Point2f d = toPx(idxs[i]) - c;
+                float projDown = d.x * faceDown.x + d.y * faceDown.y;
+                cv::Point2f dPar = faceDown * projDown;
+                cv::Point2f dPerp = d - dPar;
+                // Expand horizontally 1.24x, upward 1.70x (upper lashes/lid), downward 1.18x (tight below lower lashes)
+                float vScale = (projDown < 0.0f) ? 1.70f : 1.18f;
+                float extraPad = (projDown < 0.0f) ? (-0.28f * eyeH) : (0.14f * eyeH);
+                cv::Point2f q = c + dPerp * 1.24f + dPar * vScale + faceDown * extraPad;
+                poly.emplace_back(static_cast<int>(std::lround(q.x)), static_cast<int>(std::lround(q.y)));
+            }
+            cv::fillPoly(excl, std::vector<std::vector<cv::Point>>{poly}, cv::Scalar(1.0f), cv::LINE_AA);
+
+            // Also cover the full upper eyelid orbit fold so upper eye contour is 100% immune
+            std::vector<cv::Point> upPoly;
+            upPoly.reserve(nUp);
+            for (int i = 0; i < nUp; ++i) {
+                cv::Point2f p = toPx(upIdxs[i]);
+                upPoly.emplace_back(static_cast<int>(std::lround(p.x)), static_cast<int>(std::lround(p.y)));
+            }
+            cv::fillPoly(excl, std::vector<std::vector<cv::Point>>{upPoly}, cv::Scalar(1.0f), cv::LINE_AA);
+        };
+
+        auto fillExpandedPoly = [&](const int* idxs, int n, float sx, float sy) {
+            cv::Point2f c(0, 0);
+            for (int i = 0; i < n; ++i) c += toPx(idxs[i]);
+            c *= (1.0f / static_cast<float>(n));
+            std::vector<cv::Point> poly;
+            poly.reserve(n);
+            for (int i = 0; i < n; ++i) {
+                cv::Point2f d = toPx(idxs[i]) - c;
+                float projDown = d.x * faceDown.x + d.y * faceDown.y;
+                cv::Point2f dPar = faceDown * projDown;
+                cv::Point2f dPerp = d - dPar;
+                cv::Point2f q = c + dPerp * sx + dPar * sy;
+                poly.emplace_back(static_cast<int>(std::lround(q.x)), static_cast<int>(std::lround(q.y)));
+            }
+            cv::fillPoly(excl, std::vector<std::vector<cv::Point>>{poly}, cv::Scalar(1.0f), cv::LINE_AA);
+        };
+
+        fillExpandedEye(kLeftEye,  sizeof(kLeftEye) / sizeof(int),  kLeftUpperLid,  sizeof(kLeftUpperLid) / sizeof(int));
+        fillExpandedEye(kRightEye, sizeof(kRightEye) / sizeof(int), kRightUpperLid, sizeof(kRightUpperLid) / sizeof(int));
+        fillExpandedPoly(kLeftBrow,  sizeof(kLeftBrow) / sizeof(int),  1.10f, 1.28f);
+        fillExpandedPoly(kRightBrow, sizeof(kRightBrow) / sizeof(int), 1.10f, 1.28f);
+        fillExpandedPoly(kOuterLips, sizeof(kOuterLips) / sizeof(int), 1.08f, 1.12f);
+
+        // Tight nostril cavity circles so dark nostril shadows stay crisp
+        int nosRad = std::max(2, static_cast<int>(std::lround(eyeDist * 0.052f)));
+        cv::Point2f nosL = 0.5f * (toPx(60) + toPx(99));
+        cv::Point2f nosR = 0.5f * (toPx(290) + toPx(328));
+        cv::circle(excl, cv::Point(static_cast<int>(std::lround(nosL.x)), static_cast<int>(std::lround(nosL.y))),
+                   nosRad, cv::Scalar(1.0f), -1, cv::LINE_AA);
+        cv::circle(excl, cv::Point(static_cast<int>(std::lround(nosR.x)), static_cast<int>(std::lround(nosR.y))),
+                   nosRad, cv::Scalar(1.0f), -1, cv::LINE_AA);
+
+        float sigEx = std::max(1.0f, std::min(3.8f, eyeDist * 0.028f));
+        cv::GaussianBlur(excl, excl, cv::Size(0, 0), sigEx, sigEx, cv::BORDER_REPLICATE);
+
+        // Sharpen exclusion core so eyes/lashes/brows/lips are strictly 0.000 while edge transitions smoothly
+        for (int y = 0; y < maskH; ++y) {
+            const float* eRow = excl.ptr<float>(y);
+            float* rRow = chR.ptr<float>(y);
+            for (int x = 0; x < maskW; ++x) {
+                float e = smoothstepFace(0.06f, 0.72f, eRow[x]);
+                rRow[x] = std::min(rRow[x], 1.0f - e);
+            }
+        }
+
+        // 3. Exact Anatomical Under-Eye Crescents (chG):
+        // Strictly between the lower-lash margin and the orbital bag / malar crease!
+        cv::Mat ue(maskH, maskW, CV_32FC1, cv::Scalar(0.0f));
+        auto fillCrescent = [&](const int* topIdxs, int nTop, const int* botIdxs, int nBot) {
+            std::vector<cv::Point> poly;
+            poly.reserve(nTop + nBot);
+            // Upper edge: shifted slightly downward along faceDown to guarantee lash clearance
+            const cv::Point2f topShift = faceDown * (eyeDist * 0.042f);
+            // Lower edge: pushed down along faceDown to fully embrace deep puffiness/malar eye-bag grooves
+            const cv::Point2f botShift = faceDown * (eyeDist * 0.138f);
+            for (int i = 0; i < nTop; ++i) {
+                cv::Point2f p = toPx(topIdxs[i]) + topShift;
+                poly.emplace_back(static_cast<int>(std::lround(p.x)), static_cast<int>(std::lround(p.y)));
+            }
+            for (int i = 0; i < nBot; ++i) {
+                cv::Point2f p = toPx(botIdxs[i]) + botShift;
+                poly.emplace_back(static_cast<int>(std::lround(p.x)), static_cast<int>(std::lround(p.y)));
+            }
+            cv::fillPoly(ue, std::vector<std::vector<cv::Point>>{poly}, cv::Scalar(1.0f), cv::LINE_AA);
+        };
+        fillCrescent(kLeftUnderEyeTop,  sizeof(kLeftUnderEyeTop) / sizeof(int),
+                     kLeftUnderEyeBot,  sizeof(kLeftUnderEyeBot) / sizeof(int));
+        fillCrescent(kRightUnderEyeTop, sizeof(kRightUnderEyeTop) / sizeof(int),
+                     kRightUnderEyeBot, sizeof(kRightUnderEyeBot) / sizeof(int));
+
+        float sigUe = std::max(1.8f, std::min(7.5f, eyeDist * 0.062f));
+        cv::GaussianBlur(ue, ue, cv::Size(0, 0), sigUe, sigUe, cv::BORDER_REPLICATE);
+
+        // Lock under-eye crescent strictly outside excluded eyes/lashes/brows!
+        for (int y = 0; y < maskH; ++y) {
+            const float* uRow = ue.ptr<float>(y);
+            const float* rRow = chR.ptr<float>(y);
+            float* gRow = chG.ptr<float>(y);
+            for (int x = 0; x < maskW; ++x) {
+                // Boost interior peak slightly after Gaussian feather so center of crescent reaches ~1.0
+                float u = std::min(1.0f, uRow[x] * 1.28f) * rRow[x];
+                gRow[x] = std::max(gRow[x], u);
+            }
+        }
+    }
+
+    cv::Mat out;
+    std::vector<cv::Mat> chs = {chR, chG, chB};
+    cv::merge(chs, out);
+    return out;
+}
+
+} // namespace
+
+FaceBeautyMaskOutput KinemaCore::getOrInferFaceBeautyMask(
+    const cv::Mat& rgb32f, const cv::Mat& luma32f,
+    const std::string& modelsDir, ComputeBackend backend,
+    int frameIndex, int frameStride) {
+    FaceBeautyMaskOutput out;
+    if (rgb32f.empty() || rgb32f.type() != CV_32FC3) return out;
+
+    const std::string detPath  = resolveModelPath(ModelKind::FaceDetect, modelsDir, {});
+    const std::string meshPath = resolveModelPath(ModelKind::FaceLandmarks, modelsDir, {});
+    if (detPath.empty() || meshPath.empty()) {
+        out.modelsAvailable = false;
+        return out;
+    }
+    out.modelsAvailable = true;
+
+    const uint64_t fHash = computeFrameHash(luma32f);
+    const std::string sig = detPath + "|" + meshPath;
+    const std::string exactKey = sig + "#" + std::to_string(frameIndex);
+
+    // 1. Check shared RAM LRU cache (0.0 ms on slider drags & cached playback!)
+    {
+        std::lock_guard<std::mutex> lk(faceCacheMutex_);
+        auto it = faceMap_.find(exactKey);
+        if (it != faceMap_.end() && (fHash == 0 || it->second->frameHash == fHash)) {
+            faceLru_.splice(faceLru_.begin(), faceLru_, it->second);
+            it->second->mask8u3.convertTo(out.maskRgb32f, CV_32FC3, 1.0 / 255.0);
+            out.numFaces = it->second->numFaces;
+            out.ok = true;
+            out.fromCache = true;
+            out.provider = "Cached";
+            return out;
+        }
+        // Optional frame-stride reuse for fast export
+        const int stride = std::max(1, std::min(4, frameStride));
+        if (stride > 1 && (frameIndex % stride) != 0) {
+            const int prevKeyIdx = (frameIndex / stride) * stride;
+            auto pit = faceMap_.find(sig + "#" + std::to_string(prevKeyIdx));
+            if (pit != faceMap_.end()) {
+                pit->second->mask8u3.convertTo(out.maskRgb32f, CV_32FC3, 1.0 / 255.0);
+                out.numFaces = pit->second->numFaces;
+                out.ok = true;
+                out.fromCache = true;
+                out.provider = "Stride Cached";
+                return out;
+            }
+        }
+    }
+
+    // 2. Run YuNet Face Detection + Batched MediaPipe 468-Point FaceMesh
+    std::vector<std::vector<cv::Point2f>> rawFacesNorm;
+    std::string activeProv;
+    {
+        std::lock_guard<std::mutex> lk(ortMutex_);
+        std::string err;
+        if (!ensureRuntimeLocked(err)) return out;
+        LoadedSession* detSess  = getOrCreateSessionLocked(detPath, backend, err);
+        LoadedSession* meshSess = getOrCreateSessionLocked(meshPath, backend, err);
+        if (!detSess || !meshSess) return out;
+        activeProv = detSess->activeProvider;
+
+        // --- Stage A: YuNet [1, 3, 640, 640] BGR float32 in [0..255] (aspect-preserving letterbox) ---
+        const int srcW = rgb32f.cols;
+        const int srcH = rgb32f.rows;
+        constexpr int kDetSize = 640;
+        const float detScale = static_cast<float>(kDetSize) / static_cast<float>(std::max(srcW, srcH));
+        const int rsW = std::max(1, std::min(kDetSize, static_cast<int>(std::lround(srcW * detScale))));
+        const int rsH = std::max(1, std::min(kDetSize, static_cast<int>(std::lround(srcH * detScale))));
+
+        cv::Mat detRgb;
+        if (srcW == rsW && srcH == rsH) detRgb = rgb32f;
+        else cv::resize(rgb32f, detRgb, cv::Size(rsW, rsH), 0.0, 0.0,
+                        (detScale < 1.0f) ? cv::INTER_AREA : cv::INTER_LINEAR);
+
+        constexpr size_t kDetPlane = static_cast<size_t>(kDetSize) * kDetSize;
+        std::vector<float> detInput(3 * kDetPlane, 0.0f);
+        // YuNet expects BGR [0..255] NCHW (OpenCV dnn::blobFromImage default)
+        for (int y = 0; y < rsH; ++y) {
+            const cv::Vec3f* row = detRgb.ptr<cv::Vec3f>(y);
+            const size_t off = static_cast<size_t>(y) * kDetSize;
+            float* pB = detInput.data() + 0 * kDetPlane + off;
+            float* pG = detInput.data() + 1 * kDetPlane + off;
+            float* pR = detInput.data() + 2 * kDetPlane + off;
+            for (int x = 0; x < rsW; ++x) {
+                pR[x] = std::max(0.0f, std::min(1.0f, row[x][0])) * 255.0f;
+                pG[x] = std::max(0.0f, std::min(1.0f, row[x][1])) * 255.0f;
+                pB[x] = std::max(0.0f, std::min(1.0f, row[x][2])) * 255.0f;
+            }
+        }
+
+        const int64_t detShape[4] = {1, 3, kDetSize, kDetSize};
+        OrtValue* detInVal = nullptr;
+        if (!checkOrt(api_, api_.CreateTensorWithDataAsOrtValue(
+                cpuMemInfo_, detInput.data(), detInput.size() * sizeof(float),
+                detShape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &detInVal), err)) {
+            return out;
+        }
+
+        static const char* kDetOutNames[12] = {
+            "cls_8", "cls_16", "cls_32",
+            "obj_8", "obj_16", "obj_32",
+            "bbox_8", "bbox_16", "bbox_32",
+            "kps_8", "kps_16", "kps_32"
+        };
+        const char* detInName = detSess->inputName.c_str();
+        OrtValue* detOuts[12] = {nullptr};
+        bool detOk = checkOrt(api_, api_.Run(detSess->session, nullptr,
+                                             &detInName, &detInVal, 1,
+                                             kDetOutNames, 12, detOuts), err);
+        api_.ReleaseValue(detInVal);
+
+        std::vector<DetectedFaceBox> cands;
+        if (detOk) {
+            static constexpr int kStrides[3] = {8, 16, 32};
+            static constexpr float kScoreThresh = 0.50f;
+            const float invScaleX = static_cast<float>(srcW) / static_cast<float>(rsW);
+            const float invScaleY = static_cast<float>(srcH) / static_cast<float>(rsH);
+
+            for (int sIdx = 0; sIdx < 3; ++sIdx) {
+                float* clsPtr = nullptr; float* objPtr = nullptr;
+                float* boxPtr = nullptr; float* kpsPtr = nullptr;
+                if (api_.GetTensorMutableData(detOuts[0 + sIdx], reinterpret_cast<void**>(&clsPtr)) != nullptr ||
+                    api_.GetTensorMutableData(detOuts[3 + sIdx], reinterpret_cast<void**>(&objPtr)) != nullptr ||
+                    api_.GetTensorMutableData(detOuts[6 + sIdx], reinterpret_cast<void**>(&boxPtr)) != nullptr ||
+                    api_.GetTensorMutableData(detOuts[9 + sIdx], reinterpret_cast<void**>(&kpsPtr)) != nullptr) {
+                    continue;
+                }
+                const int stride = kStrides[sIdx];
+                const int grid = kDetSize / stride;
+                for (int r = 0; r < grid; ++r) {
+                    for (int c = 0; c < grid; ++c) {
+                        const size_t idx = static_cast<size_t>(r) * grid + c;
+                        float cs = std::max(0.0f, std::min(1.0f, clsPtr[idx]));
+                        float os = std::max(0.0f, std::min(1.0f, objPtr[idx]));
+                        float sc = std::sqrt(cs * os);
+                        if (sc < kScoreThresh) continue;
+
+                        float cx = (static_cast<float>(c) + boxPtr[idx * 4 + 0]) * stride;
+                        float cy = (static_cast<float>(r) + boxPtr[idx * 4 + 1]) * stride;
+                        float bw = std::exp(boxPtr[idx * 4 + 2]) * stride;
+                        float bh = std::exp(boxPtr[idx * 4 + 3]) * stride;
+                        if (bw < 12.0f || bh < 12.0f) continue;
+
+                        DetectedFaceBox b;
+                        b.x1 = (cx - 0.5f * bw) * invScaleX;
+                        b.y1 = (cy - 0.5f * bh) * invScaleY;
+                        b.x2 = (cx + 0.5f * bw) * invScaleX;
+                        b.y2 = (cy + 0.5f * bh) * invScaleY;
+                        b.score = sc;
+                        b.eye0 = cv::Point2f((kpsPtr[idx * 10 + 0] + c) * stride * invScaleX,
+                                             (kpsPtr[idx * 10 + 1] + r) * stride * invScaleY);
+                        b.eye1 = cv::Point2f((kpsPtr[idx * 10 + 2] + c) * stride * invScaleX,
+                                             (kpsPtr[idx * 10 + 3] + r) * stride * invScaleY);
+                        cands.push_back(b);
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < 12; ++i) if (detOuts[i]) api_.ReleaseValue(detOuts[i]);
+
+        // NMS (IoU 0.30), keep up to 4 faces
+        std::sort(cands.begin(), cands.end(), [](const DetectedFaceBox& a, const DetectedFaceBox& b) {
+            return a.score > b.score;
+        });
+        std::vector<DetectedFaceBox> kept;
+        for (const auto& c : cands) {
+            bool suppress = false;
+            for (const auto& k : kept) {
+                if (boxIoU(c, k) > 0.30f) { suppress = true; break; }
+            }
+            if (!suppress) {
+                kept.push_back(c);
+                if (kept.size() >= 4) break;
+            }
+        }
+
+        // --- Stage B: Batched MediaPipe 468-Point FaceMesh [N, 3, 192, 192] RGB float32 in [0..1] ---
+        if (!kept.empty()) {
+            constexpr int kMeshSize = 192;
+            constexpr size_t kMeshPlane = static_cast<size_t>(kMeshSize) * kMeshSize;
+            const size_t N = kept.size();
+            std::vector<float> meshInput(N * 3 * kMeshPlane, 0.0f);
+            std::vector<cv::Mat> invAffines(N);
+
+            for (size_t fi = 0; fi < N; ++fi) {
+                const auto& f = kept[fi];
+                const float cx = 0.5f * (f.x1 + f.x2);
+                const float cy = 0.5f * (f.y1 + f.y2);
+                const float side = 1.50f * std::max(f.x2 - f.x1, f.y2 - f.y1);
+                // Ensure eye line runs viewer-left -> viewer-right so roll stays within [-90, +90] deg
+                cv::Point2f eL = f.eye0, eR = f.eye1;
+                if (eL.x > eR.x) std::swap(eL, eR);
+                const float angleDeg = std::atan2(eR.y - eL.y, eR.x - eL.x) * (180.0f / 3.14159265f);
+
+                cv::Mat M = cv::getRotationMatrix2D(cv::Point2f(cx, cy), angleDeg,
+                                                    static_cast<double>(kMeshSize) / std::max(1.0, static_cast<double>(side)));
+                M.at<double>(0, 2) += 0.5 * kMeshSize - cx;
+                M.at<double>(1, 2) += 0.5 * kMeshSize - cy;
+                cv::invertAffineTransform(M, invAffines[fi]);
+
+                cv::Mat crop;
+                cv::warpAffine(rgb32f, crop, M, cv::Size(kMeshSize, kMeshSize),
+                               cv::INTER_LINEAR, cv::BORDER_CONSTANT, cv::Scalar(0, 0, 0));
+
+                float* dstBase = meshInput.data() + fi * 3 * kMeshPlane;
+                for (int y = 0; y < kMeshSize; ++y) {
+                    const cv::Vec3f* row = crop.ptr<cv::Vec3f>(y);
+                    const size_t off = static_cast<size_t>(y) * kMeshSize;
+                    float* pR = dstBase + 0 * kMeshPlane + off;
+                    float* pG = dstBase + 1 * kMeshPlane + off;
+                    float* pB = dstBase + 2 * kMeshPlane + off;
+                    for (int x = 0; x < kMeshSize; ++x) {
+                        pR[x] = std::max(0.0f, std::min(1.0f, row[x][0]));
+                        pG[x] = std::max(0.0f, std::min(1.0f, row[x][1]));
+                        pB[x] = std::max(0.0f, std::min(1.0f, row[x][2]));
+                    }
+                }
+            }
+
+            const int64_t meshShape[4] = {static_cast<int64_t>(N), 3, kMeshSize, kMeshSize};
+            OrtValue* meshInVal = nullptr;
+            if (checkOrt(api_, api_.CreateTensorWithDataAsOrtValue(
+                    cpuMemInfo_, meshInput.data(), meshInput.size() * sizeof(float),
+                    meshShape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &meshInVal), err)) {
+                const char* meshInName = meshSess->inputName.c_str();
+                std::vector<const char*> meshOutNames;
+                for (const auto& nm : meshSess->outputNames) meshOutNames.push_back(nm.c_str());
+                std::vector<OrtValue*> meshOuts(meshOutNames.size(), nullptr);
+
+                if (checkOrt(api_, api_.Run(meshSess->session, nullptr,
+                                            &meshInName, &meshInVal, 1,
+                                            meshOutNames.data(), meshOutNames.size(), meshOuts.data()), err) &&
+                    !meshOuts.empty() && meshOuts[0]) {
+                    float* lmPtr = nullptr;
+                    float* scPtr = nullptr;
+                    api_.GetTensorMutableData(meshOuts[0], reinterpret_cast<void**>(&lmPtr));
+                    if (meshOuts.size() > 1 && meshOuts[1]) {
+                        api_.GetTensorMutableData(meshOuts[1], reinterpret_cast<void**>(&scPtr));
+                    }
+                    if (lmPtr) {
+                        const float invW = 1.0f / static_cast<float>(srcW);
+                        const float invH = 1.0f / static_cast<float>(srcH);
+                        for (size_t fi = 0; fi < N; ++fi) {
+                            if (scPtr) {
+                                float prob = 1.0f / (1.0f + std::exp(-scPtr[fi]));
+                                if (prob < 0.45f) continue;
+                            }
+                            const double a00 = invAffines[fi].at<double>(0, 0);
+                            const double a01 = invAffines[fi].at<double>(0, 1);
+                            const double a02 = invAffines[fi].at<double>(0, 2);
+                            const double a10 = invAffines[fi].at<double>(1, 0);
+                            const double a11 = invAffines[fi].at<double>(1, 1);
+                            const double a12 = invAffines[fi].at<double>(1, 2);
+
+                            std::vector<cv::Point2f> pts(468);
+                            const float* flm = lmPtr + fi * 468 * 3;
+                            for (int k = 0; k < 468; ++k) {
+                                double lx = static_cast<double>(flm[k * 3 + 0]);
+                                double ly = static_cast<double>(flm[k * 3 + 1]);
+                                double fx = a00 * lx + a01 * ly + a02;
+                                double fy = a10 * lx + a11 * ly + a12;
+                                pts[k] = cv::Point2f(static_cast<float>(fx) * invW,
+                                                     static_cast<float>(fy) * invH);
+                            }
+                            rawFacesNorm.push_back(std::move(pts));
+                        }
+                    }
+                }
+                for (auto* v : meshOuts) if (v) api_.ReleaseValue(v);
+                api_.ReleaseValue(meshInVal);
+            }
+        }
+    }
+
+    // 3. Smooth Temporal Landmark EMA (eliminates sub-pixel landmark shimmer across video frames!)
+    std::vector<std::vector<cv::Point2f>> stabilizedFaces;
+    {
+        cv::Mat curTiny;
+        if (!luma32f.empty()) cv::resize(luma32f, curTiny, cv::Size(64, 36), 0.0, 0.0, cv::INTER_AREA);
+        std::lock_guard<std::mutex> lk(faceCacheMutex_);
+        bool contiguous = !faceTrack_.faces.empty() && !curTiny.empty() && !faceTrack_.prevTinyLuma.empty() &&
+                          (frameIndex > faceTrack_.lastFrameIdx) && (frameIndex - faceTrack_.lastFrameIdx <= 4);
+        if (contiguous) {
+            double sceneDiff = cv::mean(cv::abs(curTiny - faceTrack_.prevTinyLuma))[0];
+            if (sceneDiff > 0.12) contiguous = false;
+        }
+
+        std::vector<TrackedFace> nextTracked;
+        nextTracked.reserve(rawFacesNorm.size());
+        for (auto& pts : rawFacesNorm) {
+            cv::Point2f lEye = 0.5f * (pts[33] + pts[133]);
+            cv::Point2f rEye = 0.5f * (pts[362] + pts[263]);
+            cv::Point2f center = 0.5f * (lEye + rEye);
+            float ed = std::hypot(rEye.x - lEye.x, rEye.y - lEye.y);
+
+            if (contiguous) {
+                int bestPrev = -1;
+                float bestDist = 0.14f;
+                for (int pi = 0; pi < static_cast<int>(faceTrack_.faces.size()); ++pi) {
+                    float d = std::hypot(center.x - faceTrack_.faces[pi].center.x,
+                                         center.y - faceTrack_.faces[pi].center.y);
+                    if (d < bestDist) { bestDist = d; bestPrev = pi; }
+                }
+                if (bestPrev >= 0 && faceTrack_.faces[bestPrev].pts.size() == 468) {
+                    const auto& prevPts = faceTrack_.faces[bestPrev].pts;
+                    // Adaptive alpha: steady face gets strong smoothing (0.45), fast head turn tracks instantly (0.85)
+                    float moveRatio = bestDist / std::max(0.02f, ed);
+                    float alpha = std::max(0.45f, std::min(0.88f, 0.45f + moveRatio * 0.90f));
+                    for (int k = 0; k < 468; ++k) {
+                        pts[k] = prevPts[k] * (1.0f - alpha) + pts[k] * alpha;
+                    }
+                    center = 0.5f * (0.5f * (pts[33] + pts[133]) + 0.5f * (pts[362] + pts[263]));
+                }
+            }
+            nextTracked.push_back(TrackedFace{center, ed, pts});
+            stabilizedFaces.push_back(pts);
+        }
+        faceTrack_.lastFrameIdx = frameIndex;
+        faceTrack_.prevTinyLuma = curTiny;
+        faceTrack_.faces = std::move(nextTracked);
+    }
+
+    // 4. Rasterize compact 512px-long-side 3-channel anatomical Face Mask
+    const float scMask = std::min(1.0f, 512.0f / static_cast<float>(std::max(1, std::max(rgb32f.cols, rgb32f.rows))));
+    const int mW = std::max(64, static_cast<int>(std::lround(rgb32f.cols * scMask)));
+    const int mH = std::max(64, static_cast<int>(std::lround(rgb32f.rows * scMask)));
+    out.maskRgb32f = rasterizeFaceBeautyMasks(mW, mH, stabilizedFaces);
+    out.numFaces = static_cast<int>(stabilizedFaces.size());
+    out.ok = true;
+    out.provider = activeProv;
+
+    // 5. Store in RAM LRU cache
+    {
+        cv::Mat m8u3;
+        out.maskRgb32f.convertTo(m8u3, CV_8UC3, 255.0);
+        std::lock_guard<std::mutex> lk(faceCacheMutex_);
+        auto it = faceMap_.find(exactKey);
+        if (it != faceMap_.end()) {
+            it->second->frameHash = fHash;
+            it->second->numFaces = out.numFaces;
+            it->second->mask8u3 = std::move(m8u3);
+            faceLru_.splice(faceLru_.begin(), faceLru_, it->second);
+        } else {
+            faceLru_.push_front(FaceCacheEntry{exactKey, fHash, out.numFaces, std::move(m8u3)});
+            faceMap_[exactKey] = faceLru_.begin();
+            while (faceLru_.size() > 256) {
+                faceMap_.erase(faceLru_.back().key);
+                faceLru_.pop_back();
+            }
+        }
     }
     return out;
 }

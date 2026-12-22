@@ -1,3 +1,4 @@
+#include "KinemaBeauty.h"
 #include "KinemaColorPunch.h"
 #include "KinemaCore.h"
 #include "KinemaGL.h"
@@ -34,9 +35,21 @@ constexpr const char* kRefClipName = "Reference";
 // Master Controls
 constexpr const char* kStatus        = "studioStatus";
 constexpr const char* kViewMode      = "studioViewMode";
+constexpr const char* kEnableBeauty  = "enableBeauty";
 constexpr const char* kEnableLook    = "enableLook";
 constexpr const char* kEnablePunch   = "enablePunch";
 constexpr const char* kEnablePalette = "enablePalette";
+
+// Stage 0: Kinema Beauty
+constexpr const char* kGrpBeauty       = "grpStudioBeauty";
+constexpr const char* kBeautySkinEven  = "beautySkinEven";
+constexpr const char* kBeautyBlemish   = "beautyBlemish";
+constexpr const char* kBeautyUnderEye  = "beautyUnderEye";
+constexpr const char* kBeautyToneEven  = "beautyToneEven";
+constexpr const char* kBeautyPoreKeep  = "beautyPoreKeep";
+constexpr const char* kBeautySoftGlow  = "beautySoftGlow";
+constexpr const char* kBeautyAiPpl     = "beautyAiPeople";
+constexpr const char* kBeautyMix       = "beautyMasterMix";
 
 // Stage 1: Kinema Look
 constexpr const char* kGrpLook       = "grpStudioLook";
@@ -251,11 +264,24 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff) {
     // Master Controls
     defStr(kStatus, "Engine Status", "Active GPU/CPU mode and per-frame timing",
            "Kinema Studio Ready (1-Pass VRAM Pipeline)");
-    defChoice(kViewMode, "View", "Preview final output, split, depth, bloom, or skin mask",
-              {"Final Output", "Split Before / After", "3D Depth Map", "Bloom & Halation Only", "Skin Tone Mask"}, 0);
+    defChoice(kViewMode, "View", "Preview final output, split, depth, bloom, skin, or beauty mask",
+              {"Final Output", "Split Before / After", "3D Depth Map", "Bloom & Halation Only",
+               "Skin Tone Mask", "Beauty Retouch Mask"}, 0);
+    gSuites.defineBool(pSet, kEnableBeauty,  "0. Enable Beauty",      "Enable Kinema Beauty stage (VRAM pass 0, pre-optics)", 0);
     gSuites.defineBool(pSet, kEnableLook,    "1. Enable Look",        "Enable Kinema Look stage (VRAM pass 1)", 1);
     gSuites.defineBool(pSet, kEnablePunch,   "2. Enable Color Punch", "Enable Kinema Color Punch stage (VRAM pass 2)", 1);
     gSuites.defineBool(pSet, kEnablePalette, "3. Enable Palette",     "Enable Kinema Palette & Skin stage (VRAM pass 3)", 1);
+
+    // 0. Kinema Beauty Group
+    gSuites.defineGroup(pSet, kGrpBeauty, "0. Kinema Beauty", false);
+    defDbl(kBeautySkinEven, "Skin Even",  "Smooth wrinkles & rough mid-frequency skin texture",        0.35, 0.0, 1.0, 0.0, 1.0, kGrpBeauty);
+    defDbl(kBeautyBlemish,  "Blemish",    "Heal localized red spots, acne & dark blemishes",           0.30, 0.0, 1.0, 0.0, 1.0, kGrpBeauty);
+    defDbl(kBeautyUnderEye, "Under-Eye",  "Soften under-eye bag creases, hollows & dark circles",      0.25, 0.0, 1.0, 0.0, 1.0, kGrpBeauty);
+    defDbl(kBeautyToneEven, "Tone Even",  "Smooth patchy red/yellow skin blotches",                    0.20, 0.0, 1.0, 0.0, 1.0, kGrpBeauty);
+    defDbl(kBeautyPoreKeep, "Pore Keep",  "Preserve fine natural skin pore texture (never plastic)",   0.65, 0.0, 1.0, 0.0, 1.0, kGrpBeauty);
+    defDbl(kBeautySoftGlow, "Soft Glow",  "Optional subtle beauty soft-light diffusion",               0.0,  0.0, 1.0, 0.0, 1.0, kGrpBeauty);
+    gSuites.defineBool(pSet, kBeautyAiPpl, "AI People", "Restrict retouching to AI-detected people (RVM 384px)", 1, kGrpBeauty);
+    defDbl(kBeautyMix,      "Beauty Mix", "Overall Beauty blend",                                      1.0,  0.0, 1.0, 0.0, 1.0, kGrpBeauty);
 
     // 1. Kinema Look Group (concise <=11-char labels so Lightworks nested groups never clip!)
     gSuites.defineGroup(pSet, kGrpLook, "1. Kinema Look", false);
@@ -523,10 +549,22 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
     }
 
     const bool flipY = (gSuites.getInt(pSet, kFlipY, time, 1) != 0);
-    const int viewMode = std::clamp(gSuites.getInt(pSet, kViewMode, time, 0), 0, 4);
+    const int viewMode = std::clamp(gSuites.getInt(pSet, kViewMode, time, 0), 0, 5);
+    const bool enableBeauty  = (gSuites.getInt(pSet, kEnableBeauty, time, 0) != 0);
     const bool enableLook    = (gSuites.getInt(pSet, kEnableLook, time, 1) != 0);
     const bool enablePunch   = (gSuites.getInt(pSet, kEnablePunch, time, 1) != 0);
     const bool enablePalette = (gSuites.getInt(pSet, kEnablePalette, time, 1) != 0);
+
+    // 0. Read Beauty params
+    BeautyParams bp;
+    bp.skinEven     = static_cast<float>(gSuites.getDouble(pSet, kBeautySkinEven, time, 0.35));
+    bp.blemishHeal  = static_cast<float>(gSuites.getDouble(pSet, kBeautyBlemish, time, 0.30));
+    bp.underEye     = static_cast<float>(gSuites.getDouble(pSet, kBeautyUnderEye, time, 0.25));
+    bp.toneEven     = static_cast<float>(gSuites.getDouble(pSet, kBeautyToneEven, time, 0.20));
+    bp.poreKeep     = static_cast<float>(gSuites.getDouble(pSet, kBeautyPoreKeep, time, 0.65));
+    bp.softGlow     = static_cast<float>(gSuites.getDouble(pSet, kBeautySoftGlow, time, 0.0));
+    bp.aiPeopleOnly = (gSuites.getInt(pSet, kBeautyAiPpl, time, 1) != 0);
+    bp.masterMix    = static_cast<float>(gSuites.getDouble(pSet, kBeautyMix, time, 1.0));
 
     // 1. Read Look params
     CinematicHazeParams hp;
@@ -671,12 +709,13 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
         }
     }
 
+    const bool beautyActive = enableBeauty && !bp.isNoOp();
     const bool lookActive = enableLook && !isCinematicHazeNoOp(hp);
     const bool punchActive = enablePunch && (cp.masterMix > 0.001f) &&
                              (cp.colorPunch > 0.001f || cp.subDensity > 0.001f || cp.wetness > 0.001f ||
                               cp.grit > 0.001f || std::fabs(cp.sweetness) > 0.001f || cp.highlightGuard > 0.001f);
 
-    if ((viewMode == 0 || viewMode == 1) && !lookActive && !punchActive && !palActive) {
+    if ((viewMode == 0 || viewMode == 1) && !beautyActive && !lookActive && !punchActive && !palActive) {
         copyOfxPassThrough(static_cast<const uint8_t*>(srcPtr), srcRB, static_cast<uint8_t*>(dstPtr), dstRB, pd, w, h);
         gSuites.effect->clipReleaseImage(srcImg);
         gSuites.effect->clipReleaseImage(dstImg);
@@ -701,7 +740,12 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
                              (lookActive && (hp.hazeDensity > 0.001f || std::fabs(hp.bgExposureEV) > 0.001f ||
                                              hp.contrastSoften > 0.001f || hp.mediumFormatPop > 0.001f)));
     const bool needPalPplAi = (palActive && (pp.protectPeople > 0.001f || (pp.skin.aiPeopleOnly && pp.skin.isActive()))) ||
-                              (viewMode == 4 && pp.skin.aiPeopleOnly);
+                              (viewMode == 4 && pp.skin.aiPeopleOnly) ||
+                              ((beautyActive || viewMode == 5) && bp.aiPeopleOnly);
+
+    const bool needFaceAi = (beautyActive || viewMode == 5) &&
+                            !KinemaCore::resolveModelPath(ModelKind::FaceDetect, modelsDir, {}).empty() &&
+                            !KinemaCore::resolveModelPath(ModelKind::FaceLandmarks, modelsDir, {}).empty();
 
     int aiLongSide = 0;
     if (needLookAi) {
@@ -710,10 +754,20 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
     if (needPalPplAi) {
         aiLongSide = std::max(aiLongSide, 384);
     }
+    if (needFaceAi) {
+        aiLongSide = std::max(aiLongSide, 640);
+    }
 
     auto fetchAllAi = [&](const cv::Mat& smallRgb, const cv::Mat& smallLuma,
-                          cv::Mat& outLookMatte, cv::Mat& outPeopleMatte) {
+                          cv::Mat& outLookMatte, cv::Mat& outPeopleMatte, cv::Mat& outFaceMask) {
         const uint64_t fHash = KinemaCore::computeFrameHash(smallLuma);
+
+        // Fetch 468-pt anatomical Face Beauty mask if Beauty is active
+        if (needFaceAi) {
+            FaceBeautyMaskOutput fm = KinemaCore::instance().getOrInferFaceBeautyMask(
+                smallRgb, smallLuma, modelsDir, backend, frameIdx, frameStride);
+            if (fm.ok && !fm.maskRgb32f.empty()) outFaceMask = fm.maskRgb32f;
+        }
 
         // Fetch shared People matte once if either Palette or Look Protect People needs it!
         if (needPalPplAi || (needLookAi && lookProtPpl)) {
@@ -810,7 +864,8 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
                 punchActive, cp,
                 palActive, lut, pp, edgeSnap,
                 viewMode, aiLongSide, fetchAllAi,
-                &upMs, &aiMs, &gpuMs, &rdMs)) {
+                &upMs, &aiMs, &gpuMs, &rdMs,
+                beautyActive || viewMode == 5, &bp)) {
             gSuites.effect->clipReleaseImage(srcImg);
             gSuites.effect->clipReleaseImage(dstImg);
             const double totMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tTotal0).count();
@@ -836,11 +891,15 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
     cv::Mat rgb32f, luma32f, alpha32f;
     ofxToFloatFrames(static_cast<const uint8_t*>(srcPtr), srcRB, pd, w, h, flipY, rgb32f, luma32f, alpha32f);
     cv::Mat cur = rgb32f;
-    cv::Mat lookMatte, peopleMatte;
+    cv::Mat lookMatte, peopleMatte, faceMask;
     if (aiLongSide > 0) {
         cv::Mat sRgb, sLum;
         downsampleOfxToBase(static_cast<const uint8_t*>(srcPtr), srcRB, pd, w, h, flipY, aiLongSide, sRgb, sLum);
-        fetchAllAi(sRgb, sLum, lookMatte, peopleMatte);
+        fetchAllAi(sRgb, sLum, lookMatte, peopleMatte, faceMask);
+    }
+    if (beautyActive) {
+        cv::Mat fullP = peopleMatte.empty() ? cv::Mat() : refineMatteWithGuide(peopleMatte, luma32f, edgeSnap);
+        cur = renderBeauty(cur, bp, 0, fullP, faceMask);
     }
     if (lookActive) {
         cv::Mat fullD = lookMatte.empty() ? cv::Mat() : refineMatteWithGuide(lookMatte, luma32f, edgeSnap);

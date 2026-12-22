@@ -13,10 +13,12 @@
 namespace kinema {
 
 enum class ModelKind : int {
-    Subject = 0,    // BiRefNet / RMBG / ISNet / U2Net
-    Depth = 1,      // Depth Anything V2/V3 (Small / Metric Large)
-    Panoptic = 2,   // EoMT-S COCO Panoptic 640 (People, Sky, Vehicles, Animals, Foliage, Foreground, Background)
-    VideoHuman = 3  // Robust Video Matting (RVM MobileNetV3 recurrent ~6ms; auto-falls back to EoMT-S People!)
+    Subject = 0,       // BiRefNet / RMBG / ISNet / U2Net
+    Depth = 1,         // Depth Anything V2/V3 (Small / Metric Large)
+    Panoptic = 2,      // EoMT-S COCO Panoptic 640 (People, Sky, Vehicles, Animals, Foliage, Foreground, Background)
+    VideoHuman = 3,    // Robust Video Matting (RVM MobileNetV3 recurrent ~6ms; auto-falls back to EoMT-S People!)
+    FaceDetect = 4,    // YuNet lightweight face detector (228 KB, ~2ms)
+    FaceLandmarks = 5  // MediaPipe 468-point 3D Face Mesh (2.4 MB, ~2ms)
 };
 
 enum class PanopticTarget : int {
@@ -57,6 +59,19 @@ struct InferenceOutput {
     std::string provider;
     std::string modelName;
     std::string error;
+};
+
+// Anatomical Face Beauty Mask produced by YuNet + 468-Point MediaPipe FaceMesh:
+//   Channel 0 (R): featureKeep  (1.0 on skin, 0.0 STRICTLY on eyes, lids, lashes, eyebrows, lips, nostrils)
+//   Channel 1 (G): underEyeMask (1.0 EXCLUSIVELY on left & right infraorbital under-eye bag/dark-circle crescents)
+//   Channel 2 (B): faceZone     (1.0 inside detected face oval, 0.0 outside)
+struct FaceBeautyMaskOutput {
+    cv::Mat maskRgb32f;      // Top-down CV_32FC3 in [0..1] (512px long side)
+    int numFaces = 0;
+    bool modelsAvailable = false;
+    bool ok = false;
+    bool fromCache = false;
+    std::string provider;
 };
 
 // Shared process-wide AI engine + cross-plugin RAM/Disk cache.
@@ -112,6 +127,12 @@ public:
 
     // Fetch matte from shared cache or run ONNX inference. Thread-safe.
     InferenceOutput getOrInfer(const cv::Mat& rgb32f, const cv::Mat& luma32f, const InferenceRequest& req);
+
+    // Fetch or compute anatomical 468-point Face Beauty masks (YuNet + MediaPipe FaceMesh, ~3-5ms total).
+    // Returns modelsAvailable=false gracefully if face models are not installed.
+    FaceBeautyMaskOutput getOrInferFaceBeautyMask(const cv::Mat& rgb32f, const cv::Mat& luma32f,
+                                                  const std::string& modelsDir, ComputeBackend backend,
+                                                  int frameIndex, int frameStride = 1);
 
     // Motion-adaptive temporal blend using running stabilized EMA gated by actual video luma motion
     // (locks static walls/floors rock-solid while keeping moving subjects 100% ghost-free).
@@ -219,6 +240,28 @@ private:
     size_t maxRamEntries_ = 800;
     std::list<CacheEntry> ramLru_;
     std::unordered_map<std::string, std::list<CacheEntry>::iterator> ramMap_;
+
+    // Temporal stabilization & RAM cache for 468-point Face Beauty anatomical masks
+    struct TrackedFace {
+        cv::Point2f center;
+        float eyeDist = 0.0f;
+        std::vector<cv::Point2f> pts; // 468 normalized [0..1] points
+    };
+    struct FaceTrackState {
+        int lastFrameIdx = -999999;
+        cv::Mat prevTinyLuma; // 64x36 scene-cut detector
+        std::vector<TrackedFace> faces;
+    };
+    struct FaceCacheEntry {
+        std::string key;
+        uint64_t frameHash = 0;
+        int numFaces = 0;
+        cv::Mat mask8u3; // CV_8UC3
+    };
+    mutable std::mutex faceCacheMutex_;
+    FaceTrackState faceTrack_;
+    std::list<FaceCacheEntry> faceLru_;
+    std::unordered_map<std::string, std::list<FaceCacheEntry>::iterator> faceMap_;
 };
 
 } // namespace kinema

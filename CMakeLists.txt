@@ -28,6 +28,7 @@ set(KINEMA_CORE_SOURCES
     src/KinemaPalette.cpp
     src/KinemaColorPunch.cpp
     src/KinemaColorChecker.cpp
+    src/KinemaBeauty.cpp
     src/KinemaGL.cpp
 )
 
@@ -42,6 +43,7 @@ add_library(Kinema MODULE
     src/PluginColorPunch.cpp
     src/PluginColorChecker.cpp
     src/PluginStudio.cpp
+    src/PluginBeauty.cpp
     src/KinemaEntry.cpp
 )
 

@@ -18,14 +18,14 @@ This guide covers how to get the cleanest, most filmic results from the **Kinema
 ## 2. Recommended Node Routing Recipes
 
 ### Recipe 0 — Fastest 4K All-in-One Workflow (`Kinema Studio` 1-Pass VRAM Pipeline)
-When combining **Look + Color Punch + Palette & Skin** on 4K timelines or long-form projects, use **`VFX → Kinema → Kinema Studio`** as a single node:
+When combining **Beauty + Look + Color Punch + Palette & Skin** on 4K timelines or long-form projects, use **`VFX → Kinema → Kinema Studio`** as a single node:
 ```text
 Source Clip
-  → Kinema Studio  (1. Look → 2. Color Punch → 3. Palette & Skin chained in VRAM!)
+  → Kinema Studio  (0. Beauty → 1. Look → 2. Color Punch → 3. Palette & Skin chained in VRAM!)
   → Lightworks Colour Correction / LUT (optional final polish)
 ```
-- **Why it is 2×–3× faster than stacking 3 separate OFX nodes in Lightworks:** Every separate OFX plugin requires Lightworks to transfer a full 4K frame between its OpenCL pipeline and CPU RAM. `Kinema Studio` transfers the 4K frame **once**, runs all enabled stages back-to-back inside GPU VRAM in **`~0.4–0.5 ms`**, and hands the finished frame straight back (**~25–43 fps at 4K 16-bit**!).
-- Toggle **`1. Enable Look`**, **`2. Enable Color Punch`**, and **`3. Enable Palette`** independently per clip (disabled stages cost `0.0 ms` and skip their AI models automatically).
+- **Why it is 2×–4× faster than stacking separate OFX nodes in Lightworks:** Every separate OFX plugin requires Lightworks to transfer a full 4K frame between its OpenCL pipeline and CPU RAM. `Kinema Studio` transfers the 4K frame **once**, runs all enabled stages back-to-back inside GPU VRAM in **`~0.4–0.9 ms`** (running Beauty first on clean camera skin *before* film grain, bloom, and grading!), and hands the finished frame straight back (**~25–43 fps at 4K 16-bit**!).
+- Toggle **`0. Enable Beauty`**, **`1. Enable Look`**, **`2. Enable Color Punch`**, and **`3. Enable Palette`** independently per clip (disabled stages cost `0.0 ms` and skip their AI models automatically).
 - On long 4K exports, set **`AI Stride`** → **`Every 2nd Frame (2x Faster AI)`** inside `4. AI & Engine` — our GPU Fast Guided Filter still snaps depth and people edges razor-sharp to every single 4K frame!
 
 ---
@@ -125,6 +125,22 @@ Designed for standard 24-patch **ColorChecker Classic** (`4×6` grid: Dark Skin 
 3. Click **`1. Auto-Detect ColorChecker`** (or drag the 4 on-screen **Corner TL / TR / BR / BL** pins onto the chart's outer corners; adjust **`Chart Orientation`** if held sideways or upside down).
 4. Click **`2. Sample & Calibrate Chart`**. Inspect the split measured/reference swatches and ΔE readout in **Calibration Status**, then uncheck **`Show 24-Patch Grid Overlay`**.
 5. Switching **`Target Output Space`**, **`Color Solver`** (`3×3 Cinema Matrix` vs `3×6 Root-Polynomial`), or **`Matrix Smoothness`** re-solves immediately on your sampled chart without scrubbing back. Click **`Export .cube 3D LUT (33×33×33)…`** to reuse the camera calibration across other clips or apps.
+
+---
+
+### Recipe I — Anatomical Skin & Face Retouching (`Kinema Beauty` / `Kinema Studio` Stage 0)
+Always place **`Kinema Beauty`** **first** in your chain (or enable **`0. Enable Beauty`** inside `Kinema Studio`) so skin smoothing and blemish healing happen on clean footage *before* film grain, bloom, or heavy contrast grading:
+1. *(Recommended)* Place the lightweight `2.6 MB` face landmark pair (`face_detection_yunet_2023mar.onnx` + `face_landmarks_mediapipe.onnx`) inside your models folder (e.g. `models/face-beauty/`). Engine Status will confirm **`Face468:<count>`** when active.
+2. Switch **`View`** → **`Skin & Retouch Mask`** for a second to inspect targeting:
+   - **Warm Peach**: Retouchable skin (forehead, cheeks, chin, neck — zero jawline seam!).
+   - **Bright Cyan**: Exact anatomical **Under-Eye Crescents** strictly below both lower lash lines.
+   - **Dark Gray**: Strictly excluded eyes, upper eyelids, eyelashes, eyebrows, nostrils, lips, hair, and background (`0.000` change).
+3. Switch back to **`Final Output`** and pick a **`Preset`** (`Subtle Natural`, `Editorial Clean`, `Under-Eye Refresh`, `Smooth Texture`) or dial sliders directly:
+   - **`Skin Even`** (`20–55%`) + **`Pore Keep`** (`60–80%`): Smooths wrinkles and rough mid-frequency skin texture while preserving natural pores so faces never look plastic.
+   - **`Blemish`** (`30–75%`): GPU 8-tap ring spot-outlier healer that erases localized pimples, acne, and dark/red spots cleanly without touching eye contours.
+   - **`Under-Eye`** (`25–85%`): Flattens puffy under-eye bag contours and lifts dark tear-trough shadows toward the clean upper-cheek tone strictly inside the cyan infraorbital crescents.
+   - **`Tone Even`** (`15–40%`) & **`Soft Glow`** (`0–15%`): Evens patchy redness/yellowing and adds subtle cinema optical skin sheen.
+   - Keep **`AI People`** enabled (`RVM 384px`) whenever warm wood, leather, or tan walls appear behind your talent.
 
 ---
 

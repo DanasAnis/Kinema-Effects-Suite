@@ -1293,6 +1293,281 @@ void main() {
 }
 )GLSL";
 
+// 11. Kinema Beauty full GPU GLSL shader (3-band Frequency Separation + Blemish Heal + Under-Eye Soften)
+const char* kBeautyFinalFS = R"GLSL(
+#version 330 core
+in vec2 vUV;
+out vec4 fragColor;
+
+uniform sampler2D uSrc;
+uniform sampler2D uBlurFine;
+uniform sampler2D uBlurMid;
+uniform sampler2D uBlurBroad;
+uniform sampler2D uPeopleTopDown;
+uniform sampler2D uGuideAB;
+uniform sampler2D uFaceMaskTopDown;
+
+uniform vec2 uFullSize;
+uniform int uViewMode;      // 0=Final, 1=Split, 2=Beauty Mask
+uniform int uHasPeople;
+uniform int uAiPeopleOnly;
+uniform int uHasFaceMask;
+uniform float uEdgeSnap;
+uniform float uSkinEven;
+uniform float uBlemishHeal;
+uniform float uUnderEye;
+uniform float uToneEven;
+uniform float uPoreKeep;
+uniform float uSoftGlow;
+uniform float uMasterMix;
+
+float smoothRamp(float e0, float e1, float x) {
+    float t = clamp((x - e0) / max(1e-6, e1 - e0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+vec3 srgbToLin3(vec3 c) {
+    vec3 cl = clamp(c, 0.0, 1.0);
+    vec3 lo = cl / 12.92;
+    vec3 hi = pow((cl + 0.055) / 1.055, vec3(2.4));
+    return mix(lo, hi, step(vec3(0.04045), cl));
+}
+
+vec3 linToSrgb3(vec3 c) {
+    vec3 cl = clamp(c, 0.0, 1.0);
+    vec3 lo = 12.92 * cl;
+    vec3 hi = 1.055 * pow(max(cl, vec3(1e-7)), vec3(1.0 / 2.4)) - 0.055;
+    return clamp(mix(lo, hi, step(vec3(0.0031308), cl)), 0.0, 1.0);
+}
+
+vec3 srgbToOklab(vec3 srgb) {
+    vec3 lin = srgbToLin3(srgb);
+    float l = 0.4122214708 * lin.r + 0.5363325363 * lin.g + 0.0514459929 * lin.b;
+    float m = 0.2119034982 * lin.r + 0.6806995451 * lin.g + 0.1073969566 * lin.b;
+    float s = 0.0883024619 * lin.r + 0.2817188376 * lin.g + 0.6299787005 * lin.b;
+    float l_ = (l > 1e-12) ? pow(l, 1.0 / 3.0) : 0.0;
+    float m_ = (m > 1e-12) ? pow(m, 1.0 / 3.0) : 0.0;
+    float s_ = (s > 1e-12) ? pow(s, 1.0 / 3.0) : 0.0;
+    return vec3(
+        0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+        1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+        0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    );
+}
+
+vec3 oklabToSrgb(vec3 lab) {
+    float l_ = lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z;
+    float m_ = lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z;
+    float s_ = lab.x - 0.0894841775 * lab.y - 1.2914855480 * lab.z;
+    float l = l_ * l_ * l_;
+    float m = m_ * m_ * m_;
+    float s = s_ * s_ * s_;
+    vec3 lin = vec3(
+        +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+        -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+        -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+    );
+    return linToSrgb3(lin);
+}
+
+float skinProbOklab(vec3 lab) {
+    float L = lab.x;
+    float C = length(lab.yz);
+    float relC = C / max(0.18, L);
+    if (L < 0.09 || L > 0.985 || C < 0.009 || relC < 0.048 || relC > 0.56) return 0.0;
+    float hue = atan(lab.z, lab.y);
+    float dH = hue - 0.86;
+    if (dH >  3.14159265) dH -= 6.2831853;
+    if (dH < -3.14159265) dH += 6.2831853;
+    float darkBlend = 1.0 - smoothRamp(0.22, 0.52, L);
+    float leftWidth  = 0.52 + 0.14 * darkBlend;
+    float rightWidth = 0.62 + 0.12 * darkBlend;
+    float hueW = (dH < 0.0) ? exp(-0.5 * (dH / leftWidth) * (dH / leftWidth))
+                            : exp(-0.5 * (dH / rightWidth) * (dH / rightWidth));
+    if (hueW < 0.02) return 0.0;
+    float minAbsC = mix(0.017, 0.011, darkBlend);
+    float absCW = smoothRamp(minAbsC * 0.70, minAbsC * 1.85, C);
+    float relCW = smoothRamp(0.052, 0.115, relC) * (1.0 - smoothRamp(0.34, 0.54, relC));
+    float lumW  = smoothRamp(0.10, 0.22, L) * (1.0 - smoothRamp(0.91, 0.985, L));
+    return clamp(hueW * absCW * relCW * lumW, 0.0, 1.0);
+}
+
+float evalPeopleAt(vec2 uv, vec3 rawRgb) {
+    if (uHasPeople == 0 || uAiPeopleOnly == 0) return 1.0;
+    float rawP = texture(uPeopleTopDown, vec2(uv.x, 1.0 - uv.y)).r;
+    if (uEdgeSnap <= 0.005) return clamp(rawP, 0.0, 1.0);
+    vec2 ab = texture(uGuideAB, uv).rg;
+    float lum = dot(clamp(rawRgb, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722));
+    return clamp(mix(rawP, ab.x * lum + ab.y, uEdgeSnap), 0.0, 1.0);
+}
+
+void main() {
+    vec4 origTex = texture(uSrc, vUV);
+    vec3 orig = clamp(origTex.rgb, 0.0, 1.0);
+
+    if (uViewMode == 1) {
+        if (vUV.x < 0.5) { fragColor = origTex; return; }
+        if (abs(vUV.x - 0.5) * uFullSize.x < 1.0) { fragColor = vec4(0.95, 0.95, 0.95, origTex.a); return; }
+    }
+
+    vec3 bFine  = clamp(texture(uBlurFine,  vUV).rgb, 0.0, 1.0);
+    vec3 bMid   = clamp(texture(uBlurMid,   vUV).rgb, 0.0, 1.0);
+    vec3 bBroad = clamp(texture(uBlurBroad, vUV).rgb, 0.0, 1.0);
+
+    float pplW = evalPeopleAt(vUV, orig);
+    vec3 fm = (uHasFaceMask != 0)
+        ? clamp(texture(uFaceMaskTopDown, vec2(vUV.x, 1.0 - vUV.y)).rgb, 0.0, 1.0)
+        : vec3(1.0, 0.0, 0.0);
+    float featKeep = fm.r; // 0.0 strictly on eyes, lids, lashes, eyebrows, lips, nostrils
+    float ueMask   = fm.g; // 1.0 strictly on anatomical infraorbital under-eye crescents
+    float faceZone = fm.b;
+
+    vec3 labOrig = srgbToOklab(orig);
+    vec3 labMid  = srgbToOklab(bMid);
+    float origC = length(labOrig.yz);
+    float blemishRescue = skinProbOklab(labMid)
+        * smoothRamp(0.18, 0.32, labOrig.x)
+        * smoothRamp(0.015, 0.044, origC);
+    float skinRaw = max(skinProbOklab(labOrig), 0.92 * blemishRescue);
+
+    // Edge & dark-feature shield: keeps eyes, eyelashes, eyebrows, nostrils & lips razor-sharp!
+    vec2 px = 1.0 / max(uFullSize, vec2(1.0));
+    float lL = dot(texture(uSrc, vUV - vec2(px.x, 0.0)).rgb, vec3(0.2126, 0.7152, 0.0722));
+    float lR = dot(texture(uSrc, vUV + vec2(px.x, 0.0)).rgb, vec3(0.2126, 0.7152, 0.0722));
+    float lD = dot(texture(uSrc, vUV - vec2(0.0, px.y)).rgb, vec3(0.2126, 0.7152, 0.0722));
+    float lU = dot(texture(uSrc, vUV + vec2(0.0, px.y)).rgb, vec3(0.2126, 0.7152, 0.0722));
+    float grad = length(vec2(lR - lL, lU - lD));
+    float edgeShield = smoothRamp(0.035, 0.14, grad);
+    float darkShield = 1.0 - smoothRamp(0.13, 0.23, labOrig.x);
+
+    float edgeAmt = (uHasFaceMask != 0) ? (0.92 * (1.0 - 0.50 * faceZone)) : 0.92;
+    float darkHaloShield = (uHasFaceMask != 0) ? 1.0 : smoothRamp(0.18, 0.30, labMid.x);
+    float safeSkin = clamp(skinRaw * pplW * featKeep * darkHaloShield *
+                           (1.0 - edgeAmt * edgeShield) * (1.0 - darkShield), 0.0, 1.0);
+    float blemishSkin = clamp(skinRaw * pplW * featKeep * darkHaloShield *
+                              (1.0 - ((uHasFaceMask != 0) ? 0.32 : 0.85) * edgeShield) *
+                              (1.0 - darkShield), 0.0, 1.0);
+    float ueZone = (uHasFaceMask != 0)
+        ? clamp(ueMask * featKeep * pplW * clamp(skinRaw + 0.40 * ueMask, 0.0, 1.0) * (1.0 - darkShield), 0.0, 1.0)
+        : safeSkin;
+
+    if (uViewMode == 2) {
+        float l = dot(orig, vec3(0.2126, 0.7152, 0.0722)) * 0.42;
+        vec3 vis = mix(vec3(l), vec3(1.0, 0.56, 0.42), safeSkin * 0.80);
+        if (uHasFaceMask != 0 && ueZone > 0.01) {
+            vis = mix(vis, vec3(0.20, 0.88, 1.0), ueZone * 0.85);
+        }
+        fragColor = vec4(vis, origTex.a);
+        return;
+    }
+
+    if (safeSkin <= 0.002 && blemishSkin <= 0.002 && ueZone <= 0.002) {
+        fragColor = origTex;
+        return;
+    }
+
+    // 1. 3-Band Edge-Preserving Frequency Separation (Skin Evening + Broad Under-Eye Bag Flattening + Pore Keep)
+    vec3 res = orig;
+    float bagMidSmooth    = (uHasFaceMask != 0) ? (uUnderEye * 0.85 * ueZone) : 0.0;
+    float bagBroadFlatten = (uHasFaceMask != 0) ? (uUnderEye * 0.58 * ueZone) : 0.0;
+    float midReduce = max(uSkinEven * 0.82 * safeSkin, bagMidSmooth);
+    if (midReduce > 0.001 || bagBroadFlatten > 0.001 || uSkinEven > 0.001) {
+        vec3 fineTex  = orig - bFine;
+        vec3 midTex   = bFine - bMid;
+        vec3 broadTex = bMid - bBroad;
+        float midAtten   = 1.0 - midReduce;
+        float broadAtten = 1.0 - bagBroadFlatten;
+        float fineAtten  = 1.0 - uSkinEven * (1.0 - uPoreKeep) * 0.58 * safeSkin;
+        res = clamp(bBroad + broadTex * broadAtten + midTex * midAtten + fineTex * fineAtten, 0.0, 1.0);
+    }
+
+    // 2. Oklab 8-Tap Ring Blemish Healer + Anatomical Under-Eye Refresh + Tone Evening
+    if (uBlemishHeal > 0.001 || uUnderEye > 0.001 || uToneEven > 0.001) {
+        vec3 lab      = srgbToOklab(res);
+        vec3 labBroad = srgbToOklab(bBroad);
+
+        if (uBlemishHeal > 0.001 && blemishSkin > 0.002) {
+            float rY = max(3.0 / max(uFullSize.y, 1.0), 0.0085);
+            vec2 radUV = vec2(rY * (uFullSize.y / max(uFullSize.x, 1.0)), rY);
+            vec2 ringDir[8] = vec2[8](
+                vec2( 1.0,  0.0), vec2( 0.707107,  0.707107),
+                vec2( 0.0,  1.0), vec2(-0.707107,  0.707107),
+                vec2(-1.0,  0.0), vec2(-0.707107, -0.707107),
+                vec2( 0.0, -1.0), vec2( 0.707107, -0.707107)
+            );
+            vec3 ringSum = vec3(0.0);
+            float ringW = 0.0;
+            for (int k = 0; k < 8; ++k) {
+                vec3 sc = clamp(texture(uBlurFine, vUV + ringDir[k] * radUV).rgb, 0.0, 1.0);
+                vec3 sLab = srgbToOklab(sc);
+                float sp = skinProbOklab(sLab);
+                float cleanW = (0.12 + 0.88 * sp) * smoothRamp(0.14, 0.28, sLab.x);
+                cleanW *= (0.70 + 0.60 * smoothRamp(-0.02, 0.06, sLab.x - labMid.x));
+                ringSum += sLab * cleanW;
+                ringW += cleanW;
+            }
+            vec3 refLab = (ringW > 0.05) ? (ringSum / ringW) : labMid;
+            refLab = mix(labMid, refLab, 0.75);
+
+            float spotDark = smoothRamp(0.011, 0.065, refLab.x - lab.x);
+            float spotRed  = smoothRamp(0.006, 0.036, lab.y - refLab.y);
+            float spotW = clamp(max(spotDark * 1.15, spotRed * 1.35) * uBlemishHeal * blemishSkin, 0.0, 1.0);
+            if (spotW > 0.002) {
+                lab.x = mix(lab.x, refLab.x, 0.90 * spotW);
+                lab.y = mix(lab.y, refLab.y, 0.94 * spotW);
+                lab.z = mix(lab.z, refLab.z, 0.86 * spotW);
+            }
+        }
+
+        if (uUnderEye > 0.001 && ueZone > 0.002) {
+            if (uHasFaceMask != 0) {
+                // OpenGL vUV is bottom-up, so subtracting 0.030 from vUV.y samples the clean upper cheek below the bag!
+                float cheekShift = max(5.0 / max(uFullSize.y, 1.0), 0.030);
+                vec3 cheekRgb = clamp(texture(uBlurBroad, vUV - vec2(0.0, cheekShift)).rgb, 0.0, 1.0);
+                vec3 labCheek = srgbToOklab(cheekRgb);
+                float targetL = max(labBroad.x, labCheek.x);
+                float drop    = clamp(targetL - lab.x, 0.0, 0.34);
+                float cool    = clamp(labCheek.z - lab.z, 0.0, 0.08);
+                float troughW = smoothRamp(0.005, 0.068, drop + cool * 1.5);
+                float wEye    = uUnderEye * ueZone;
+                float liftAmt = drop * 1.05 * (0.48 + 0.52 * troughW) + 0.058 * (1.0 - smoothRamp(0.74, 0.92, lab.x));
+                lab.x = clamp(lab.x + liftAmt * wEye, 0.0, 1.0);
+                float tintW = clamp(0.88 * wEye * (0.40 + 0.60 * troughW), 0.0, 1.0);
+                lab.y = mix(lab.y, labCheek.y, 0.62 * tintW);
+                lab.z = mix(lab.z, labCheek.z, 0.86 * tintW);
+            } else {
+                float trough   = clamp(labBroad.x - lab.x, 0.0, 0.20);
+                float coolCast = clamp(labBroad.z - lab.z, 0.0, 0.06);
+                float troughW  = smoothRamp(0.014, 0.085, trough + coolCast * 1.5);
+                float eyeGuard = smoothRamp(0.22, 0.36, lab.x) * (1.0 - smoothRamp(0.76, 0.92, lab.x));
+                float wEye     = uUnderEye * safeSkin * eyeGuard;
+                lab.x = clamp(lab.x + trough * 0.55 * wEye * (0.30 + 0.70 * troughW), 0.0, 1.0);
+                float tintW = clamp(0.65 * wEye * troughW, 0.0, 1.0);
+                lab.y = mix(lab.y, labBroad.y, 0.40 * tintW);
+                lab.z = mix(lab.z, labBroad.z, 0.72 * tintW);
+            }
+        }
+
+        if (uToneEven > 0.001 && safeSkin > 0.002) {
+            float tW = uToneEven * 0.58 * safeSkin;
+            lab.y = mix(lab.y, labBroad.y, tW);
+            lab.z = mix(lab.z, labBroad.z, tW * 0.85);
+        }
+
+        res = oklabToSrgb(lab);
+    }
+
+    // 3. Optional Subtle Cinema Beauty Soft-Light Diffusion
+    if (uSoftGlow > 0.001 && safeSkin > 0.002) {
+        float glowW = uSoftGlow * 0.30 * safeSkin;
+        vec3 screenCol = 1.0 - (1.0 - res) * (1.0 - bMid);
+        res = mix(res, screenCol, glowW);
+    }
+
+    fragColor = vec4(mix(orig, res, uMasterMix), origTex.a);
+}
+)GLSL";
+
 // -------------------------------------------------------------------------
 // Per-OpenGL-Context Cache (FBOs, VAOs, Shaders, Upload Textures)
 // -------------------------------------------------------------------------
@@ -1316,6 +1591,7 @@ struct GlContextState {
     GLuint progPaletteFinal = 0;
     GLuint progPunchLuma = 0;
     GLuint progColorPunchFinal = 0;
+    GLuint progBeautyFinal = 0;
 
     // Reusable FBOs
     GlFboTex normSrc2D;
@@ -1326,9 +1602,12 @@ struct GlContextState {
     GlFboTex mfLow, mfLowTmp;
     GlFboTex punchFine, punchFineTmp, punchMed, punchMedTmp;
 
-    // Reusable upload textures (top-down 1-channel matte + 3D LUT)
+    // Reusable upload textures (top-down 1-channel matte + 3-channel Face Beauty mask + 3D LUT)
     GLuint matteTex = 0;
     int matteW = 0, matteH = 0;
+
+    GLuint faceMaskTex = 0;
+    int faceMaskW = 0, faceMaskH = 0;
 
     GLuint lut3DTex = 0;
     int lut3DSize = 0;
@@ -1407,11 +1686,12 @@ struct GlContextState {
         progPaletteFinal    = linkProgram(kPaletteFinalFS);
         progPunchLuma       = linkProgram(kPunchLumaFS);
         progColorPunchFinal = linkProgram(kColorPunchFinalFS);
+        progBeautyFinal     = linkProgram(kBeautyFinalFS);
 
         valid = (vao != 0 && dstWrapFbo != 0 &&
                  progBlit && progBlitRect && progGuideInit && progBoxSep && progGuideAB &&
                  progHighlight && progGaussSep && progBloomCombine && progLookFinal &&
-                 progPaletteFinal && progPunchLuma && progColorPunchFinal);
+                 progPaletteFinal && progPunchLuma && progColorPunchFinal && progBeautyFinal);
         return valid;
     }
 
@@ -1428,6 +1708,7 @@ struct GlContextState {
         punchFine.destroy(); punchFineTmp.destroy();
         punchMed.destroy(); punchMedTmp.destroy();
         if (matteTex) { g.DeleteTextures(1, &matteTex); matteTex = 0; }
+        if (faceMaskTex) { g.DeleteTextures(1, &faceMaskTex); faceMaskTex = 0; }
         if (lut3DTex) { g.DeleteTextures(1, &lut3DTex); lut3DTex = 0; }
         if (dstWrapFbo) { g.DeleteFramebuffers(1, &dstWrapFbo); dstWrapFbo = 0; }
         if (linearSampler && g.DeleteSamplers) { g.DeleteSamplers(1, &linearSampler); linearSampler = 0; }
@@ -1435,7 +1716,7 @@ struct GlContextState {
         auto delP = [&](GLuint& p) { if (p) { g.DeleteProgram(p); p = 0; } };
         delP(progBlit); delP(progBlitRect); delP(progGuideInit); delP(progBoxSep);
         delP(progGuideAB); delP(progHighlight); delP(progGaussSep); delP(progBloomCombine);
-        delP(progLookFinal); delP(progPaletteFinal); delP(progPunchLuma); delP(progColorPunchFinal);
+        delP(progLookFinal); delP(progPaletteFinal); delP(progPunchLuma); delP(progColorPunchFinal); delP(progBeautyFinal);
         initialized = false;
         valid = false;
     }
@@ -1542,6 +1823,29 @@ struct GlContextState {
             matteH = cont.rows;
         } else {
             g.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, cont.cols, cont.rows, GL_RED, GL_FLOAT, cont.data);
+        }
+        return true;
+    }
+
+    // Upload compact top-down CV_32FC3 anatomical Face Beauty mask (R=featureKeep, G=underEye, B=faceZone)
+    bool uploadFaceMask(const cv::Mat& fm32f) {
+        if (fm32f.empty() || fm32f.type() != CV_32FC3) return false;
+        cv::Mat cont = fm32f.isContinuous() ? fm32f : fm32f.clone();
+        auto& g = glApi();
+        g.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        g.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        if (!faceMaskTex) g.GenTextures(1, &faceMaskTex);
+        g.BindTexture(GL_TEXTURE_2D, faceMaskTex);
+        g.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        g.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        g.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        g.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        if (faceMaskW != cont.cols || faceMaskH != cont.rows) {
+            g.TexImage2D(GL_TEXTURE_2D, 0, GL_RGB32F, cont.cols, cont.rows, 0, GL_RGB, GL_FLOAT, cont.data);
+            faceMaskW = cont.cols;
+            faceMaskH = cont.rows;
+        } else {
+            g.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, cont.cols, cont.rows, GL_RGB, GL_FLOAT, cont.data);
         }
         return true;
     }
@@ -2659,6 +2963,118 @@ bool KinemaGL::renderColorPunchGL(const GlTexInfo& src, const GlTexInfo& dst,
     return true;
 }
 
+bool KinemaGL::renderBeautyGL(const GlTexInfo& src, const GlTexInfo& dst,
+                              const BeautyParams& bp,
+                              int viewMode,
+                              const cv::Mat& rawPeopleTopDown32f,
+                              float edgeSnap,
+                              const cv::Mat& rawFaceMaskTopDown32f) {
+    GlContextState* st = getCurrentCtxState();
+    if (!st || src.texId == 0 || dst.width <= 0 || dst.height <= 0) return false;
+    if (viewMode != 2 && bp.isNoOp()) return renderPassThrough(src, dst);
+
+    GlStateGuard guard;
+    GLuint src2D = st->prepareSrc2D(src);
+    if (!src2D) return false;
+
+    const int w = dst.width;
+    const int h = dst.height;
+    auto& g = glApi();
+
+    // 1. Optional AI People matte upload + GPU Fast Guided Filter (~0.2ms!)
+    const bool hasPeople = (bp.aiPeopleOnly && !rawPeopleTopDown32f.empty());
+    if (hasPeople) {
+        if (!st->uploadMatte(rawPeopleTopDown32f)) return false;
+        if (!st->runGpuGuidedFilter(src2D, w, h, edgeSnap)) return false;
+    }
+    const bool hasFaceMask = (!rawFaceMaskTopDown32f.empty() && rawFaceMaskTopDown32f.type() == CV_32FC3);
+    if (hasFaceMask) {
+        if (!st->uploadFaceMask(rawFaceMaskTopDown32f)) return false;
+    }
+
+    // 2. Compact 3-band Gaussian pyramid reusing bloomS1/S2/S3 FBOs (zero extra VRAM, ~0.18ms!)
+    const float scF = std::min(0.5f, 960.0f / static_cast<float>(std::max(1, std::max(w, h))));
+    const int fW = std::max(16, static_cast<int>(std::lround(w * scF)));
+    const int fH = std::max(16, static_cast<int>(std::lround(h * scF)));
+    const int mW = std::max(16, fW / 2);
+    const int mH = std::max(16, fH / 2);
+    const int bW = std::max(16, mW / 2);
+    const int bH = std::max(16, mH / 2);
+
+    if (!st->bloomS1.ensure(fW, fH, GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT) ||
+        !st->bloomS1Tmp.ensure(fW, fH, GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT) ||
+        !st->bloomS2.ensure(mW, mH, GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT) ||
+        !st->bloomS2Tmp.ensure(mW, mH, GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT) ||
+        !st->bloomS3.ensure(bW, bH, GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT) ||
+        !st->bloomS3Tmp.ensure(bW, bH, GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT)) {
+        return false;
+    }
+
+    // Downsample chain BEFORE blurring so each scale gets clean area-averaged input
+    auto blitDown = [&](GLuint inTex, GlFboTex& outFbo) {
+        g.BindFramebuffer(GL_FRAMEBUFFER, outFbo.fbo);
+        g.Viewport(0, 0, outFbo.w, outFbo.h);
+        g.UseProgram(st->progBlit);
+        st->bindTex2D(0, inTex);
+        g.Uniform1i(g.GetUniformLocation(st->progBlit, "uTex"), 0);
+        g.Uniform1i(g.GetUniformLocation(st->progBlit, "uFlipY"), 0);
+        st->drawTri();
+    };
+    blitDown(src2D, st->bloomS1);
+    blitDown(st->bloomS1.tex, st->bloomS2);
+    blitDown(st->bloomS2.tex, st->bloomS3);
+
+    const float sigF = std::max(1.0f, static_cast<float>(std::max(fW, fH)) * 0.0020f);
+    const float sigM = std::max(1.6f, static_cast<float>(std::max(mW, mH)) * 0.0075f);
+    const float sigB = std::max(2.6f, static_cast<float>(std::max(bW, bH)) * 0.0220f);
+    st->runGaussSep(st->bloomS1, st->bloomS1Tmp, sigF);
+    st->runGaussSep(st->bloomS2, st->bloomS2Tmp, sigM);
+    st->runGaussSep(st->bloomS3, st->bloomS3Tmp, sigB);
+
+    bool attachedWrap = false;
+    if (!st->bindDstTarget(dst, guard.drawFbo, attachedWrap)) return false;
+
+    GLuint prog = st->progBeautyFinal;
+    g.UseProgram(prog);
+    st->bindTex2D(0, src2D);
+    st->bindTex2D(1, st->bloomS1.tex);
+    st->bindTex2D(2, st->bloomS2.tex);
+    st->bindTex2D(3, st->bloomS3.tex);
+    if (hasPeople) {
+        st->bindTex2D(4, st->matteTex);
+        if (edgeSnap > 0.005f) st->bindTex2D(5, st->guideAB0.tex);
+    }
+    if (hasFaceMask) {
+        st->bindTex2D(6, st->faceMaskTex);
+    }
+
+    g.Uniform1i(g.GetUniformLocation(prog, "uSrc"), 0);
+    g.Uniform1i(g.GetUniformLocation(prog, "uBlurFine"), 1);
+    g.Uniform1i(g.GetUniformLocation(prog, "uBlurMid"), 2);
+    g.Uniform1i(g.GetUniformLocation(prog, "uBlurBroad"), 3);
+    g.Uniform1i(g.GetUniformLocation(prog, "uPeopleTopDown"), 4);
+    g.Uniform1i(g.GetUniformLocation(prog, "uGuideAB"), 5);
+    g.Uniform1i(g.GetUniformLocation(prog, "uFaceMaskTopDown"), 6);
+
+    g.Uniform2f(g.GetUniformLocation(prog, "uFullSize"), static_cast<float>(w), static_cast<float>(h));
+    g.Uniform1i(g.GetUniformLocation(prog, "uViewMode"), viewMode);
+    g.Uniform1i(g.GetUniformLocation(prog, "uHasPeople"), hasPeople ? 1 : 0);
+    g.Uniform1i(g.GetUniformLocation(prog, "uAiPeopleOnly"), bp.aiPeopleOnly ? 1 : 0);
+    g.Uniform1i(g.GetUniformLocation(prog, "uHasFaceMask"), hasFaceMask ? 1 : 0);
+    g.Uniform1f(g.GetUniformLocation(prog, "uEdgeSnap"), std::max(0.0f, std::min(1.0f, edgeSnap)));
+    g.Uniform1f(g.GetUniformLocation(prog, "uSkinEven"), std::max(0.0f, std::min(1.0f, bp.skinEven)));
+    g.Uniform1f(g.GetUniformLocation(prog, "uBlemishHeal"), std::max(0.0f, std::min(1.0f, bp.blemishHeal)));
+    g.Uniform1f(g.GetUniformLocation(prog, "uUnderEye"), std::max(0.0f, std::min(1.0f, bp.underEye)));
+    g.Uniform1f(g.GetUniformLocation(prog, "uToneEven"), std::max(0.0f, std::min(1.0f, bp.toneEven)));
+    g.Uniform1f(g.GetUniformLocation(prog, "uPoreKeep"), std::max(0.0f, std::min(1.0f, bp.poreKeep)));
+    g.Uniform1f(g.GetUniformLocation(prog, "uSoftGlow"), std::max(0.0f, std::min(1.0f, bp.softGlow)));
+    g.Uniform1f(g.GetUniformLocation(prog, "uMasterMix"), std::max(0.0f, std::min(1.0f, bp.masterMix)));
+
+    st->drawTri();
+    st->unbindDstTarget(dst, attachedWrap);
+    return true;
+}
+
 bool KinemaGL::hasHeadlessGpu() {
     auto& eng = eglOffload();
     std::lock_guard<std::mutex> lk(eng.apiMtx);
@@ -2872,17 +3288,16 @@ bool KinemaGL::renderColorPunchCpuOffload(
     return true;
 }
 
-bool KinemaGL::renderStudioCpuOffload(
+bool KinemaGL::renderBeautyCpuOffload(
     const uint8_t* srcData, int srcRowBytes,
     uint8_t* dstData, int dstRowBytes,
     PixelDepth depth, int w, int h, bool flipY,
-    bool enableLook, const CinematicHazeParams& lookP, float lookEdgeSnap,
-    bool enablePunch, const ColorPunchParams& punchP,
-    bool enablePalette, const Lut3D& lut, const PaletteParams& palP, float palEdgeSnap,
+    const BeautyParams& bp,
     int viewMode,
+    float edgeSnap,
     int aiLongSide,
     const std::function<void(const cv::Mat& smallRgb, const cv::Mat& smallLuma,
-                             cv::Mat& outLookMatte, cv::Mat& outPeopleMatte)>& fetchAiCb,
+                             cv::Mat& outPeopleMatte, cv::Mat& outFaceMask)>& fetchAiCb,
     double* outUploadMs,
     double* outAiMs,
     double* outGpuMs,
@@ -2921,13 +3336,93 @@ bool KinemaGL::renderStudioCpuOffload(
     });
     if (!stage1Ok) return false;
 
-    cv::Mat lookMatte, peopleMatte;
+    cv::Mat rawPeopleTopDown, rawFaceMaskTopDown;
     if (aiLongSide > 0 && fetchAiCb) {
         const auto ta0 = std::chrono::steady_clock::now();
-        fetchAiCb(smallRgb, smallLuma, lookMatte, peopleMatte);
+        fetchAiCb(smallRgb, smallLuma, rawPeopleTopDown, rawFaceMaskTopDown);
         aiMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count();
     }
 
+    bool stage3Ok = false;
+    eng.runOnGpuThread([&]() {
+        const auto t2 = std::chrono::steady_clock::now();
+        if (!renderBeautyGL(sInfo, dInfo, bp, viewMode, rawPeopleTopDown, edgeSnap, rawFaceMaskTopDown)) return;
+        const auto t3 = std::chrono::steady_clock::now();
+        eng.readbackFboToOfx(eng.slots[sIdx].dstFbo, dstData, dstRowBytes, depth, w, h, flipY);
+        const auto t4 = std::chrono::steady_clock::now();
+        gpuMs = std::chrono::duration<double, std::milli>(t3 - t2).count();
+        rdMs  = std::chrono::duration<double, std::milli>(t4 - t3).count();
+        stage3Ok = true;
+    });
+    if (!stage3Ok) return false;
+
+    if (outUploadMs)   *outUploadMs   = upMs;
+    if (outAiMs)       *outAiMs       = aiMs;
+    if (outGpuMs)      *outGpuMs      = gpuMs;
+    if (outReadbackMs) *outReadbackMs = rdMs;
+    return true;
+}
+
+bool KinemaGL::renderStudioCpuOffload(
+    const uint8_t* srcData, int srcRowBytes,
+    uint8_t* dstData, int dstRowBytes,
+    PixelDepth depth, int w, int h, bool flipY,
+    bool enableLook, const CinematicHazeParams& lookP, float lookEdgeSnap,
+    bool enablePunch, const ColorPunchParams& punchP,
+    bool enablePalette, const Lut3D& lut, const PaletteParams& palP, float palEdgeSnap,
+    int viewMode,
+    int aiLongSide,
+    const std::function<void(const cv::Mat& smallRgb, const cv::Mat& smallLuma,
+                             cv::Mat& outLookMatte, cv::Mat& outPeopleMatte,
+                             cv::Mat& outFaceMask)>& fetchAiCb,
+    double* outUploadMs,
+    double* outAiMs,
+    double* outGpuMs,
+    double* outReadbackMs,
+    bool enableBeauty,
+    const BeautyParams* beautyP) {
+    if (!srcData || !dstData || w <= 0 || h <= 0 || depth == PixelDepth::Unknown) return false;
+
+    auto& eng = eglOffload();
+    if (!eng.ensureReadyLocked()) return false;
+
+    EglOffloadEngine::SlotGuard slot(eng);
+    const int sIdx = slot.idx;
+
+    bool stage1Ok = false;
+    double upMs = 0.0, aiMs = 0.0, gpuMs = 0.0, rdMs = 0.0;
+    cv::Mat smallRgb, smallLuma;
+    GlTexInfo sInfo{0, GL_TEXTURE_2D, w, h}, dInfo{0, GL_TEXTURE_2D, w, h};
+
+    eng.runOnGpuThread([&]() {
+        if (!eng.ensureSlotTextures(sIdx, w, h, depth)) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        eng.uploadOfxToTex(eng.slots[sIdx].srcTex, srcData, srcRowBytes, depth, w, h, flipY);
+        const auto t1 = std::chrono::steady_clock::now();
+        upMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+        sInfo.texId = eng.slots[sIdx].srcTex;
+        dInfo.texId = eng.slots[sIdx].dstTex;
+        if (aiLongSide > 0 && fetchAiCb) {
+            const auto ta0 = std::chrono::steady_clock::now();
+            const float sc = std::min(1.0f, static_cast<float>(aiLongSide) / static_cast<float>(std::max(w, h)));
+            const int aiW = std::max(32, static_cast<int>(std::lround(w * sc)));
+            const int aiH = std::max(32, static_cast<int>(std::lround(h * sc)));
+            if (!readbackDownsampled(sInfo, aiW, aiH, smallRgb, smallLuma)) return;
+            aiMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count();
+        }
+        stage1Ok = true;
+    });
+    if (!stage1Ok) return false;
+
+    cv::Mat lookMatte, peopleMatte, faceMask;
+    if (aiLongSide > 0 && fetchAiCb) {
+        const auto ta0 = std::chrono::steady_clock::now();
+        fetchAiCb(smallRgb, smallLuma, lookMatte, peopleMatte, faceMask);
+        aiMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count();
+    }
+
+    const bool runBeauty = enableBeauty && beautyP && !beautyP->isNoOp() && (viewMode == 0 || viewMode == 1);
     const bool punchNoOp = (!enablePunch) || (punchP.masterMix <= 0.001f) ||
                            (punchP.colorPunch <= 0.001f && punchP.subDensity <= 0.001f && punchP.wetness <= 0.001f &&
                             punchP.grit <= 0.001f && std::fabs(punchP.sweetness) <= 0.001f && punchP.highlightGuard <= 0.001f);
@@ -2939,15 +3434,18 @@ bool KinemaGL::renderStudioCpuOffload(
     bool stage3Ok = false;
     eng.runOnGpuThread([&]() {
         const auto t2 = std::chrono::steady_clock::now();
-        // Diagnostic view modes: Depth (2), Bloom/Halation (3), Skin Mask (4)
+        // Diagnostic view modes: Depth (2), Bloom/Halation (3), Skin Mask (4), Beauty Retouch Mask (5)
         if (viewMode == 2 || viewMode == 3) {
             int lookVm = (viewMode == 2) ? 1 : 2;
             if (!renderLookGL(sInfo, dInfo, lookP, lookVm, lookMatte, lookEdgeSnap)) return;
         } else if (viewMode == 4) {
             Lut3D useLut = lut.valid() ? lut : buildIdentityLut(17);
             if (!renderPaletteGL(sInfo, dInfo, useLut, palP, 4, peopleMatte, palEdgeSnap)) return;
+        } else if (viewMode == 5) {
+            BeautyParams bpVis = beautyP ? *beautyP : BeautyParams();
+            if (!renderBeautyGL(sInfo, dInfo, bpVis, 2, peopleMatte, palEdgeSnap, faceMask)) return;
         } else {
-            const int activeCount = (runLook ? 1 : 0) + (runPunch ? 1 : 0) + (runPal ? 1 : 0);
+            const int activeCount = (runBeauty ? 1 : 0) + (runLook ? 1 : 0) + (runPunch ? 1 : 0) + (runPal ? 1 : 0);
             if (activeCount == 0) {
                 if (!renderPassThrough(sInfo, dInfo)) return;
             } else {
@@ -2963,6 +3461,12 @@ bool KinemaGL::renderStudioCpuOffload(
                     return GlTexInfo{t, GL_TEXTURE_2D, w, h};
                 };
 
+                // Hollywood DI Order: 0. Beauty (clean raw skin!) -> 1. Look (Optics/Grain) -> 2. Punch -> 3. Palette
+                if (runBeauty) {
+                    GlTexInfo nxt = nextDst();
+                    if (!renderBeautyGL(cur, nxt, *beautyP, 0, peopleMatte, palEdgeSnap, faceMask)) return;
+                    cur = nxt;
+                }
                 if (runLook) {
                     GlTexInfo nxt = nextDst();
                     if (!renderLookGL(cur, nxt, lookP, 0, lookMatte, lookEdgeSnap)) return;

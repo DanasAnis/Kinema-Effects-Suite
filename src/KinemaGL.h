@@ -1,5 +1,6 @@
 #pragma once
 
+#include "KinemaBeauty.h"
 #include "KinemaColorPunch.h"
 #include "KinemaGrading.h"
 #include "KinemaMatte.h"
@@ -77,6 +78,17 @@ public:
                             const ColorPunchParams& cp,
                             int viewMode);
 
+    // Full GPU GLSL implementation of Kinema Beauty:
+    // Edge-preserving 3-band Frequency Separation (wrinkle/skin evening with pore & eye/lash protection),
+    // 468-pt Anatomical Face Landmark targeting (strict eye/lid/brow/lip exclusion + infraorbital under-eye crescents),
+    // 8-tap Ring Spot-Outlier Blemish Healer, and optional AI People gating (~0.4ms @ 4K!).
+    bool renderBeautyGL(const GlTexInfo& src, const GlTexInfo& dst,
+                        const BeautyParams& bp,
+                        int viewMode,
+                        const cv::Mat& rawPeopleTopDown32f,
+                        float edgeSnap,
+                        const cv::Mat& rawFaceMaskTopDown32f = cv::Mat());
+
     // -------------------------------------------------------------------------
     // Headless Hardware GPU Offload (Dedicated Persistent EGL Worker Thread):
     // Accelerates CPU-only OFX hosts (e.g. Lightworks 2026) on NVIDIA/AMD/Intel GPUs
@@ -125,9 +137,24 @@ public:
         double* outGpuMs = nullptr,
         double* outReadbackMs = nullptr);
 
-    // Unified All-in-One Kinema Studio GPU Pipeline (Look -> Color Punch -> Palette in VRAM!):
-    // Runs ALL enabled stages back-to-back on the same GPU texture (~0.65 ms total in VRAM!)
-    // with ONE upload and ONE readback (eliminates 4x host OpenCL<->CPU hops & 2x PCIe transfers!).
+    bool renderBeautyCpuOffload(
+        const uint8_t* srcData, int srcRowBytes,
+        uint8_t* dstData, int dstRowBytes,
+        PixelDepth depth, int w, int h, bool flipY,
+        const BeautyParams& bp,
+        int viewMode,
+        float edgeSnap,
+        int aiLongSide,
+        const std::function<void(const cv::Mat& smallRgb, const cv::Mat& smallLuma,
+                                 cv::Mat& outPeopleMatte, cv::Mat& outFaceMask)>& fetchAiCb,
+        double* outUploadMs = nullptr,
+        double* outAiMs = nullptr,
+        double* outGpuMs = nullptr,
+        double* outReadbackMs = nullptr);
+
+    // Unified All-in-One Kinema Studio GPU Pipeline (Beauty -> Look -> Color Punch -> Palette in VRAM!):
+    // Runs ALL enabled stages back-to-back on the same GPU texture (~0.5-0.9 ms total in VRAM!)
+    // with ONE upload and ONE readback (eliminates host OpenCL<->CPU hops & redundant PCIe transfers!).
     bool renderStudioCpuOffload(
         const uint8_t* srcData, int srcRowBytes,
         uint8_t* dstData, int dstRowBytes,
@@ -135,14 +162,17 @@ public:
         bool enableLook, const CinematicHazeParams& lookP, float lookEdgeSnap,
         bool enablePunch, const ColorPunchParams& punchP,
         bool enablePalette, const Lut3D& lut, const PaletteParams& palP, float palEdgeSnap,
-        int viewMode, // 0=Final, 1=Split Before/After, 2=Depth Map, 3=Bloom/Halation, 4=Skin Mask
+        int viewMode, // 0=Final, 1=Split Before/After, 2=Depth Map, 3=Bloom/Halation, 4=Skin Mask, 5=Beauty Mask
         int aiLongSide,
         const std::function<void(const cv::Mat& smallRgb, const cv::Mat& smallLuma,
-                                 cv::Mat& outLookMatte, cv::Mat& outPeopleMatte)>& fetchAiCb,
+                                 cv::Mat& outLookMatte, cv::Mat& outPeopleMatte,
+                                 cv::Mat& outFaceMask)>& fetchAiCb,
         double* outUploadMs = nullptr,
         double* outAiMs = nullptr,
         double* outGpuMs = nullptr,
-        double* outReadbackMs = nullptr);
+        double* outReadbackMs = nullptr,
+        bool enableBeauty = false,
+        const BeautyParams* beautyP = nullptr);
 
 private:
     KinemaGL() = default;

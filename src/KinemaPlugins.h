@@ -213,5 +213,6 @@ OfxPlugin* getPalettePlugin();
 OfxPlugin* getColorPunchPlugin();
 OfxPlugin* getColorCheckerPlugin();
 OfxPlugin* getStudioPlugin();
+OfxPlugin* getBeautyPlugin();
 
 } // namespace kinema
