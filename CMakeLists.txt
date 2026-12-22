@@ -28,6 +28,7 @@ set(KINEMA_CORE_SOURCES
     src/KinemaPalette.cpp
     src/KinemaColorPunch.cpp
     src/KinemaColorChecker.cpp
+    src/KinemaGL.cpp
 )
 
 add_library(Kinema MODULE
@@ -40,6 +41,7 @@ add_library(Kinema MODULE
     src/PluginPalette.cpp
     src/PluginColorPunch.cpp
     src/PluginColorChecker.cpp
+    src/PluginStudio.cpp
     src/KinemaEntry.cpp
 )
 
@@ -59,6 +61,8 @@ target_link_libraries(Kinema PRIVATE
 
 target_compile_options(Kinema PRIVATE
     -O3
+    -fno-math-errno
+    -fno-trapping-math
     -fvisibility=hidden
     -Wall
     -Wextra
@@ -105,7 +109,9 @@ if(BUILD_TESTS)
         ${CMAKE_DL_LIBS}
     )
     target_compile_options(test_kinema PRIVATE
-        -O2
+        -O3
+        -fno-math-errno
+        -fno-trapping-math
         -Wall
         -Wextra
         -Wno-unused-parameter

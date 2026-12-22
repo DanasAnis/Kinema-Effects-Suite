@@ -1,19 +1,23 @@
 #pragma once
 
 #include "ofxCore.h"
+#include "ofxGPURender.h"
 #include "ofxImageEffect.h"
 #include "ofxParam.h"
 #include "ofxProperty.h"
 
+#include <cstring>
 #include <string>
 
 namespace kinema {
 
 struct HostSuites {
-    OfxHost*               host = nullptr;
-    OfxImageEffectSuiteV1* effect = nullptr;
-    OfxPropertySuiteV1*    prop = nullptr;
-    OfxParameterSuiteV1*   param = nullptr;
+    OfxHost*                           host = nullptr;
+    OfxImageEffectSuiteV1*             effect = nullptr;
+    OfxPropertySuiteV1*                prop = nullptr;
+    OfxParameterSuiteV1*               param = nullptr;
+    OfxImageEffectOpenGLRenderSuiteV1* gl = nullptr;
+    bool                               hostSupportsGL = false;
 
     bool fetchFrom(OfxHost* h) {
         host = h;
@@ -24,7 +28,41 @@ struct HostSuites {
             const_cast<void*>(host->fetchSuite(host->host, kOfxPropertySuite, 1)));
         param = reinterpret_cast<OfxParameterSuiteV1*>(
             const_cast<void*>(host->fetchSuite(host->host, kOfxParameterSuite, 1)));
+        gl = reinterpret_cast<OfxImageEffectOpenGLRenderSuiteV1*>(
+            const_cast<void*>(host->fetchSuite(host->host, kOfxOpenGLRenderSuite, 1)));
+
+        hostSupportsGL = false;
+        if (gl && prop && host->host) {
+            char* glSup = nullptr;
+            if (prop->propGetString(host->host, kOfxImageEffectPropOpenGLRenderSupported, 0, &glSup) == kOfxStatOK &&
+                glSup && std::strcmp(glSup, "true") == 0) {
+                hostSupportsGL = true;
+            }
+        }
         return (effect && prop && param);
+    }
+
+    bool isOpenGLEnabled(OfxPropertySetHandle inArgs, bool contextAttached = false) const {
+        if (!gl || !gl->clipLoadTexture || !gl->clipFreeTexture) return false;
+        if (prop && inArgs) {
+            int enabled = 0;
+            if (prop->propGetInt(inArgs, kOfxImageEffectPropOpenGLEnabled, 0, &enabled) == kOfxStatOK) {
+                return enabled != 0;
+            }
+        }
+        // OpenFX 1.3 hosts (such as Lightworks) omit OfxImageEffectPropOpenGLEnabled on render inArgs
+        // and negotiate via OfxImageEffectPropOpenGLRenderSupported / OfxActionOpenGLContextAttached.
+        return hostSupportsGL || contextAttached;
+    }
+
+    static bool isOpenGLAttachAction(const char* action) {
+        return action && std::strcmp(action, kOfxActionOpenGLContextAttached) == 0;
+    }
+
+    static bool isOpenGLDetachAction(const char* action) {
+        // Handle both OpenFX header spelling ("kOfxActionOpenGLContextDetached") and Lightworks spelling ("OfxActionOpenGLContextDetached")
+        return action && (std::strcmp(action, kOfxActionOpenGLContextDetached) == 0 ||
+                          std::strcmp(action, "OfxActionOpenGLContextDetached") == 0);
     }
 
     int getInt(OfxParamSetHandle pSet, const char* name, double time, int defVal) const {
@@ -174,5 +212,6 @@ OfxPlugin* getCinematicHazePlugin();
 OfxPlugin* getPalettePlugin();
 OfxPlugin* getColorPunchPlugin();
 OfxPlugin* getColorCheckerPlugin();
+OfxPlugin* getStudioPlugin();
 
 } // namespace kinema

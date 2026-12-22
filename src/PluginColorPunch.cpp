@@ -1,8 +1,13 @@
 #include "KinemaColorPunch.h"
+#include "KinemaGL.h"
 #include "KinemaMatte.h"
 #include "KinemaPlugins.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace kinema {
@@ -226,8 +231,7 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
     }
 
     const bool flipY = (gSuites.getInt(pSet, kFlipY, time, 1) != 0);
-    cv::Mat rgb32f, luma32f, alpha32f;
-    ofxToFloatFrames(static_cast<const uint8_t*>(srcPtr), srcRB, pd, w, h, flipY, rgb32f, luma32f, alpha32f);
+    const auto tStart = std::chrono::steady_clock::now();
 
     ColorPunchParams cp;
     cp.inputSpace     = static_cast<InputSignalMode>(std::clamp(gSuites.getInt(pSet, kInputSpace, time, 0), 0, 2));
@@ -239,10 +243,45 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
     cp.highlightGuard = static_cast<float>(gSuites.getDouble(pSet, kHighlightGuard, time, 0.80));
     cp.protectSkin    = static_cast<float>(gSuites.getDouble(pSet, kProtectSkin, time, 0.55));
     cp.masterMix      = static_cast<float>(gSuites.getDouble(pSet, kMasterMix, time, 1.0));
+    const int viewMode = std::clamp(gSuites.getInt(pSet, kViewMode, time, 0), 0, 1);
 
+    const bool isNoOp = (cp.masterMix <= 0.001f) ||
+                        (cp.colorPunch <= 0.001f && cp.subDensity <= 0.001f && cp.wetness <= 0.001f &&
+                         cp.grit <= 0.001f && std::fabs(cp.sweetness) <= 0.001f && cp.highlightGuard <= 0.001f);
+    if (isNoOp) {
+        copyOfxPassThrough(static_cast<const uint8_t*>(srcPtr), srcRB, static_cast<uint8_t*>(dstPtr), dstRB, pd, w, h);
+        gSuites.effect->clipReleaseImage(srcImg);
+        gSuites.effect->clipReleaseImage(dstImg);
+        return kOfxStatOK;
+    }
+
+    auto logPunchDiag = [&](const char* mode, double upMs, double gpuMs, double rdMs) {
+        if (!std::getenv("KINEMA_DIAG_LOG")) return;
+        const double totMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tStart).count();
+        const char* dTag = (pd == PixelDepth::Float32) ? "F32" : (pd == PixelDepth::Short16 ? "U16" : "U8");
+        if (FILE* f = std::fopen("/tmp/kinema_diag.txt", "a")) {
+            std::fprintf(f, "[ColorPunch] %s %.1fms [up %.1f + gpu %.1f + rd %.1f] %dx%d %s\n",
+                         mode, totMs, upMs, gpuMs, rdMs, w, h, dTag);
+            std::fclose(f);
+        }
+    };
+
+    // PRIMARY HARDWARE GPU PATH (Dedicated Headless EGL Worker Thread -> ~10ms at 4K U16 vs ~500ms CPU!)
+    double upMs = 0.0, gpuMs = 0.0, rdMs = 0.0;
+    if (KinemaGL::instance().renderColorPunchCpuOffload(
+            static_cast<const uint8_t*>(srcPtr), srcRB,
+            static_cast<uint8_t*>(dstPtr), dstRB,
+            pd, w, h, flipY, cp, viewMode, &upMs, &gpuMs, &rdMs)) {
+        gSuites.effect->clipReleaseImage(srcImg);
+        gSuites.effect->clipReleaseImage(dstImg);
+        logPunchDiag("GPU(EGL)", upMs, gpuMs, rdMs);
+        return kOfxStatOK;
+    }
+
+    cv::Mat rgb32f, luma32f, alpha32f;
+    ofxToFloatFrames(static_cast<const uint8_t*>(srcPtr), srcRB, pd, w, h, flipY, rgb32f, luma32f, alpha32f);
     cv::Mat outRgb = renderColorPunch(rgb32f, cp);
 
-    const int viewMode = std::clamp(gSuites.getInt(pSet, kViewMode, time, 0), 0, 1);
     if (viewMode == 1) {
         const int midX = w / 2;
         for (int y = 0; y < h; ++y) {
@@ -256,6 +295,7 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
     floatFramesToOfx(outRgb, alpha32f, static_cast<uint8_t*>(dstPtr), dstRB, pd, w, h, flipY);
     gSuites.effect->clipReleaseImage(srcImg);
     gSuites.effect->clipReleaseImage(dstImg);
+    logPunchDiag("CPU", 0.0, 0.0, 0.0);
     return kOfxStatOK;
 }
 

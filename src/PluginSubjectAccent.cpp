@@ -375,14 +375,17 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
     }
 
     if (!hitMatte) {
-        InferenceOutput inf = KinemaCore::instance().getOrInfer(rgb32f, luma32f, req);
+        cv::Mat aiRgb, aiLuma;
+        const int aiLong = (req.kind == ModelKind::Subject) ? 1024 : 960;
+        downsampleOfxToBase(static_cast<const uint8_t*>(srcPtr), srcRB, pd, w, h, flipY, aiLong, aiRgb, aiLuma);
+        InferenceOutput inf = KinemaCore::instance().getOrInfer(aiRgb, aiLuma, req);
         if (!inf.ok || inf.matte32f.empty()) {
             copyOfxPassThrough(static_cast<const uint8_t*>(srcPtr), srcRB, static_cast<uint8_t*>(dstPtr), dstRB, pd, w, h);
             gSuites.effect->clipReleaseImage(srcImg);
             gSuites.effect->clipReleaseImage(dstImg);
             return kOfxStatOK;
         }
-        cv::Mat stable = KinemaCore::instance().temporalBlendCached(req, sig, req.frameIndex, inf.matte32f, tempS, luma32f);
+        cv::Mat stable = KinemaCore::instance().temporalBlendCached(req, sig, req.frameIndex, inf.matte32f, tempS, aiLuma);
         if (req.kind == ModelKind::Depth) stable = simplifyDepthCinemaPlanes(stable);
         cv::Mat refined = refineMatteWithGuide(stable, luma32f, snap);
 

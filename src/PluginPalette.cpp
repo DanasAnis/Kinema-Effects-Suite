@@ -1,4 +1,5 @@
 #include "KinemaCore.h"
+#include "KinemaGL.h"
 #include "KinemaMatte.h"
 #include "KinemaPalette.h"
 #include "KinemaPlugins.h"
@@ -6,7 +7,10 @@
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
@@ -81,6 +85,18 @@ struct PaletteInstanceData {
     int pplKeyFrameIdx = -999999;
     int pplKeyW = 0, pplKeyH = 0;
     int pplKeySnapQ = -1;
+
+    // Compact GuidedCoeffs cache for Zero-Copy Direct 4K CPU path
+    GuidedCoeffs gcCachedPeople;
+    uint64_t gcPplHash = 0;
+    int gcPplFrameIdx = -999999;
+    int gcPplSnapQ = -1;
+
+    // Tiny model-res AI People matte cache for OpenGL GPU path
+    bool glAttached = false;
+    cv::Mat glCachedPeopleRaw;
+    uint64_t glPplHash = 0;
+    int glPplFrameIdx = -999999;
 };
 
 PaletteInstanceData* getInstData(OfxImageEffectHandle inst) {
@@ -130,6 +146,7 @@ OfxStatus onDescribe(OfxImageEffectHandle eff) {
     gSuites.prop->propSetInt(props, kOfxImageEffectPropSupportsMultipleClipPARs, 0, 0);
     gSuites.prop->propSetInt(props, kOfxImageEffectPropSupportsTiles, 0, 0);
     gSuites.prop->propSetString(props, kOfxImageEffectPluginRenderThreadSafety, 0, kOfxImageEffectRenderInstanceSafe);
+    gSuites.prop->propSetString(props, kOfxImageEffectPropOpenGLRenderSupported, 0, "true");
     return kOfxStatOK;
 }
 
@@ -368,6 +385,231 @@ OfxStatus onInstanceChanged(OfxImageEffectHandle inst, OfxPropertySetHandle inAr
     return kOfxStatReplyDefault;
 }
 
+OfxStatus onRenderGL(OfxImageEffectHandle inst, OfxParamSetHandle pSet, double time,
+                     OfxImageClipHandle srcClip, OfxImageClipHandle dstClip) {
+    if (!gSuites.gl || !gSuites.gl->clipLoadTexture || !gSuites.gl->clipFreeTexture) return kOfxStatGLRenderFailed;
+    if (!KinemaGL::instance().hasCurrentContext()) return kOfxStatGLRenderFailed;
+
+    const int viewMode = std::clamp(gSuites.getInt(pSet, kViewMode, time, 0), 0, 4);
+    // Reference PiP (2) and Palette Swatches (3) diagnostic overlays fall back cleanly to CPU
+    if (viewMode == 2 || viewMode == 3) return kOfxStatGLRenderFailed;
+
+    OfxPropertySetHandle srcTexH = nullptr, dstTexH = nullptr;
+    if (gSuites.gl->clipLoadTexture(srcClip, time, nullptr, nullptr, &srcTexH) != kOfxStatOK || !srcTexH) {
+        return kOfxStatGLRenderFailed;
+    }
+    if (gSuites.gl->clipLoadTexture(dstClip, time, nullptr, nullptr, &dstTexH) != kOfxStatOK || !dstTexH) {
+        gSuites.gl->clipFreeTexture(srcTexH);
+        return kOfxStatGLRenderFailed;
+    }
+    auto freeBoth = [&]() {
+        gSuites.gl->clipFreeTexture(srcTexH);
+        gSuites.gl->clipFreeTexture(dstTexH);
+    };
+
+    int srcIdx = 0, srcTgt = 0, dstIdx = 0, dstTgt = 0;
+    int sB[4] = {0}, dB[4] = {0};
+    gSuites.prop->propGetInt(srcTexH, kOfxImageEffectPropOpenGLTextureIndex, 0, &srcIdx);
+    gSuites.prop->propGetInt(srcTexH, kOfxImageEffectPropOpenGLTextureTarget, 0, &srcTgt);
+    gSuites.prop->propGetIntN(srcTexH, kOfxImagePropBounds, 4, sB);
+    gSuites.prop->propGetInt(dstTexH, kOfxImageEffectPropOpenGLTextureIndex, 0, &dstIdx);
+    gSuites.prop->propGetInt(dstTexH, kOfxImageEffectPropOpenGLTextureTarget, 0, &dstTgt);
+    gSuites.prop->propGetIntN(dstTexH, kOfxImagePropBounds, 4, dB);
+
+    const int w = std::min(sB[2] - sB[0], dB[2] - dB[0]);
+    const int h = std::min(sB[3] - sB[1], dB[3] - dB[1]);
+    if (srcIdx <= 0 || w <= 0 || h <= 0) {
+        freeBoth();
+        return kOfxStatGLRenderFailed;
+    }
+
+    GlTexInfo srcInfo{static_cast<uint32_t>(srcIdx), static_cast<uint32_t>(srcTgt), w, h};
+    GlTexInfo dstInfo{static_cast<uint32_t>(std::max(0, dstIdx)), static_cast<uint32_t>(dstTgt), w, h};
+
+    const int methodIdx = std::clamp(gSuites.getInt(pSet, kMethod, time, 0), 0, 2);
+    const float guard   = static_cast<float>(gSuites.getDouble(pSet, kGamutGuard, time, 0.50));
+    PaletteParams pp;
+    pp.method            = static_cast<PaletteMethod>(methodIdx);
+    pp.lumaStrength      = static_cast<float>(gSuites.getDouble(pSet, kLumaStrength, time, 0.75));
+    pp.chromaStrength    = static_cast<float>(gSuites.getDouble(pSet, kChromaStrength, time, 0.85));
+    pp.gamutGuard        = guard;
+    pp.protectPeople     = static_cast<float>(gSuites.getDouble(pSet, kProtectPeople, time, 0.0));
+    pp.masterMix         = static_cast<float>(gSuites.getDouble(pSet, kMasterMix, time, 1.0));
+    pp.skin.toneCorrect  = static_cast<float>(gSuites.getDouble(pSet, kSkinCorrect, time, 0.0));
+    pp.skin.warmthRosy   = static_cast<float>(gSuites.getDouble(pSet, kSkinWarmRosy, time, 0.0));
+    pp.skin.richness     = static_cast<float>(gSuites.getDouble(pSet, kSkinRichness, time, 0.0));
+    pp.skin.uniformity   = static_cast<float>(gSuites.getDouble(pSet, kSkinUniformity, time, 0.0));
+    pp.skin.lumaLift     = static_cast<float>(gSuites.getDouble(pSet, kSkinLumaLift, time, 0.0));
+    pp.skin.aiPeopleOnly = (gSuites.getInt(pSet, kSkinAiOnly, time, 0) != 0);
+
+    if ((viewMode == 0 || viewMode == 1) && pp.masterMix <= 0.001f) {
+        bool ok = KinemaGL::instance().renderPassThrough(srcInfo, dstInfo);
+        freeBoth();
+        return ok ? kOfxStatOK : kOfxStatGLRenderFailed;
+    }
+
+    // 1. Reference image (connected Reference clip via tiny 128x128 GPU readback OR cached Reference Image file)
+    cv::Mat refRgb32f;
+    OfxImageClipHandle refClip = nullptr;
+    if (gSuites.effect->clipGetHandle(inst, kRefClipName, &refClip, nullptr) == kOfxStatOK && refClip) {
+        OfxPropertySetHandle refClipProps = nullptr;
+        int connected = 0;
+        if (gSuites.effect->clipGetPropertySet(refClip, &refClipProps) == kOfxStatOK && refClipProps) {
+            gSuites.prop->propGetInt(refClipProps, kOfxImageClipPropConnected, 0, &connected);
+        }
+        if (connected) {
+            OfxPropertySetHandle refTexH = nullptr;
+            if (gSuites.gl->clipLoadTexture(refClip, time, nullptr, nullptr, &refTexH) == kOfxStatOK && refTexH) {
+                int rIdx = 0, rTgt = 0, rB[4] = {0};
+                gSuites.prop->propGetInt(refTexH, kOfxImageEffectPropOpenGLTextureIndex, 0, &rIdx);
+                gSuites.prop->propGetInt(refTexH, kOfxImageEffectPropOpenGLTextureTarget, 0, &rTgt);
+                gSuites.prop->propGetIntN(refTexH, kOfxImagePropBounds, 4, rB);
+                int rw = rB[2] - rB[0], rh = rB[3] - rB[1];
+                if (rIdx > 0 && rw > 0 && rh > 0) {
+                    GlTexInfo rInfo{static_cast<uint32_t>(rIdx), static_cast<uint32_t>(rTgt), rw, rh};
+                    cv::Mat rLum;
+                    KinemaGL::instance().readbackDownsampled(rInfo, 128, 128, refRgb32f, rLum);
+                }
+                gSuites.gl->clipFreeTexture(refTexH);
+            }
+        }
+    }
+
+    auto* data = getInstData(inst);
+    if (refRgb32f.empty()) {
+        std::string refPath = gSuites.getString(pSet, kRefPath);
+        if (!refPath.empty() && data) {
+            std::error_code ec;
+            int64_t mtime = 0;
+            if (fs::exists(refPath, ec)) {
+                mtime = static_cast<int64_t>(fs::last_write_time(refPath, ec).time_since_epoch().count());
+            }
+            std::lock_guard<std::mutex> lk(data->mtx);
+            if (data->cachedRefPath != refPath || data->cachedRefMtime != mtime || data->cachedRefImg.empty()) {
+                std::string err;
+                data->cachedRefImg = loadReferenceImage(refPath, 512, &err);
+                data->cachedRefPath = refPath;
+                data->cachedRefMtime = mtime;
+            }
+            refRgb32f = data->cachedRefImg;
+        }
+    }
+
+    if (refRgb32f.empty() && !pp.skin.isActive() && viewMode != 4) {
+        bool ok = KinemaGL::instance().renderPassThrough(srcInfo, dstInfo);
+        freeBoth();
+        return ok ? kOfxStatOK : kOfxStatGLRenderFailed;
+    }
+
+    // 2. Solve or fetch cached 17^3 3D LUT (reads back ONLY a tiny 64x64 thumbnail ONCE when locked!)
+    Lut3D lut;
+    if (refRgb32f.empty()) {
+        lut = buildIdentityLut(17);
+        if (data) {
+            std::lock_guard<std::mutex> lk(data->mtx);
+            data->cachedLut = lut;
+        }
+    } else {
+        const int guardQ = static_cast<int>(std::lround(guard * 100.0f));
+        const bool lockSrc = (gSuites.getInt(pSet, kLockSource, time, 1) != 0);
+        const uint64_t refH = hashSmallRgb(refRgb32f);
+
+        bool needThumb = true;
+        if (data && lockSrc) {
+            std::lock_guard<std::mutex> lk(data->mtx);
+            needThumb = !data->hasLockedSrc;
+        }
+        cv::Mat thumbRgb, thumbLum;
+        if (needThumb) {
+            if (!KinemaGL::instance().readbackDownsampled(srcInfo, 64, 64, thumbRgb, thumbLum)) {
+                freeBoth();
+                return kOfxStatGLRenderFailed;
+            }
+        }
+
+        if (data) {
+            std::lock_guard<std::mutex> lk(data->mtx);
+            cv::Mat sampleSrc;
+            uint64_t srcH = 0;
+            if (lockSrc) {
+                if (!data->hasLockedSrc) {
+                    data->lockedSrcThumb = thumbRgb;
+                    data->lockedSrcHash = hashSmallRgb(thumbRgb);
+                    data->hasLockedSrc = true;
+                }
+                sampleSrc = data->lockedSrcThumb;
+                srcH = data->lockedSrcHash;
+            } else {
+                sampleSrc = thumbRgb;
+                srcH = hashSmallRgb(thumbRgb);
+            }
+
+            if (!data->cachedLut.valid() ||
+                data->lutKeySrcHash != srcH ||
+                data->lutKeyRefHash != refH ||
+                data->lutKeyMethod != methodIdx ||
+                data->lutKeyGuardQ != guardQ) {
+                data->cachedLut = solvePaletteLut(sampleSrc, refRgb32f,
+                                                  static_cast<PaletteMethod>(methodIdx), guard, 17);
+                data->lutKeySrcHash = srcH;
+                data->lutKeyRefHash = refH;
+                data->lutKeyMethod  = methodIdx;
+                data->lutKeyGuardQ  = guardQ;
+            }
+            lut = data->cachedLut;
+        } else {
+            lut = solvePaletteLut(thumbRgb, refRgb32f, static_cast<PaletteMethod>(methodIdx), guard, 17);
+        }
+    }
+
+    // 3. Optional AI People Mask (tiny 640x360 GPU readback -> RVM / EoMT-S -> GPU Guided Filter!)
+    const float snap = static_cast<float>(gSuites.getDouble(pSet, kEdgeSnap, time, 0.65));
+    cv::Mat rawPeopleTopDown;
+    if (pp.protectPeople > 0.001f || (pp.skin.aiPeopleOnly && (pp.skin.isActive() || viewMode == 4))) {
+        const float sc = std::min(1.0f, 640.0f / static_cast<float>(std::max(w, h)));
+        const int aiW = std::max(32, static_cast<int>(std::lround(w * sc)));
+        const int aiH = std::max(32, static_cast<int>(std::lround(h * sc)));
+        cv::Mat smallRgb, smallLuma;
+        if (KinemaGL::instance().readbackDownsampled(srcInfo, aiW, aiH, smallRgb, smallLuma)) {
+            InferenceRequest req;
+            req.kind = ModelKind::VideoHuman;
+            req.backend = static_cast<ComputeBackend>(std::clamp(gSuites.getInt(pSet, kBackend, time, 0), 0, 3));
+            req.modelsDir = gSuites.getString(pSet, kModelsDir);
+            req.frameIndex = static_cast<int>(std::lround(time));
+            req.frameStride = std::clamp(gSuites.getInt(pSet, kFrameStride, time, 0), 0, 2) + 1;
+            req.useDiskCache = (gSuites.getInt(pSet, kUseDiskCache, time, 0) != 0);
+
+            const uint64_t fHash = KinemaCore::computeFrameHash(smallLuma);
+            bool hit = false;
+            if (data) {
+                std::lock_guard<std::mutex> lk(data->mtx);
+                if (!data->glCachedPeopleRaw.empty() &&
+                    data->glPplFrameIdx == req.frameIndex &&
+                    data->glPplHash == fHash) {
+                    rawPeopleTopDown = data->glCachedPeopleRaw;
+                    hit = true;
+                }
+            }
+            if (!hit) {
+                InferenceOutput pInf = KinemaCore::instance().getOrInfer(smallRgb, smallLuma, req);
+                if (pInf.ok && !pInf.matte32f.empty()) {
+                    rawPeopleTopDown = pInf.matte32f;
+                    if (data) {
+                        std::lock_guard<std::mutex> lk(data->mtx);
+                        data->glCachedPeopleRaw = rawPeopleTopDown;
+                        data->glPplFrameIdx = req.frameIndex;
+                        data->glPplHash = fHash;
+                    }
+                }
+            }
+        }
+    }
+
+    bool ok = KinemaGL::instance().renderPaletteGL(srcInfo, dstInfo, lut, pp, viewMode, rawPeopleTopDown, snap);
+    freeBoth();
+    return ok ? kOfxStatOK : kOfxStatGLRenderFailed;
+}
+
 OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
     double time = 0.0;
     gSuites.prop->propGetDouble(inArgs, kOfxPropTime, 0, &time);
@@ -379,6 +621,13 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
     gSuites.effect->clipGetHandle(inst, kOfxImageEffectSimpleSourceClipName, &srcClip, nullptr);
     gSuites.effect->clipGetHandle(inst, kOfxImageEffectOutputClipName, &dstClip, nullptr);
     if (!srcClip || !dstClip) return kOfxStatFailed;
+
+    auto* instD = getInstData(inst);
+    if (gSuites.isOpenGLEnabled(inArgs, instD ? instD->glAttached : false)) {
+        OfxStatus glSt = onRenderGL(inst, pSet, time, srcClip, dstClip);
+        if (glSt == kOfxStatOK) return kOfxStatOK;
+        // Seamless in-call fallback to CPU!
+    }
 
     OfxPropertySetHandle srcImg = nullptr, dstImg = nullptr;
     if (gSuites.effect->clipGetImage(srcClip, time, nullptr, &srcImg) != kOfxStatOK || !srcImg) return kOfxStatFailed;
@@ -419,6 +668,225 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
     }
 
     const bool flipY = (gSuites.getInt(pSet, kFlipY, time, 1) != 0);
+    const auto tPalStart = std::chrono::steady_clock::now();
+
+    // ULTRA-FAST GPU / ZERO-COPY DIRECT PATH for Matched Result (0), Split (1), & Skin Mask (4)
+    if (viewModeCheck == 0 || viewModeCheck == 1 || viewModeCheck == 4) {
+        cv::Mat refRgb32f;
+        OfxImageClipHandle refClip = nullptr;
+        if (gSuites.effect->clipGetHandle(inst, kRefClipName, &refClip, nullptr) == kOfxStatOK && refClip) {
+            OfxPropertySetHandle refClipProps = nullptr;
+            int connected = 0;
+            if (gSuites.effect->clipGetPropertySet(refClip, &refClipProps) == kOfxStatOK && refClipProps)
+                gSuites.prop->propGetInt(refClipProps, kOfxImageClipPropConnected, 0, &connected);
+            if (connected) {
+                OfxPropertySetHandle refImg = nullptr;
+                if (gSuites.effect->clipGetImage(refClip, time, nullptr, &refImg) == kOfxStatOK && refImg) {
+                    void* rPtr = nullptr; int rRB = 0, rB[4] = {0}; char* rDepth = nullptr;
+                    gSuites.prop->propGetPointer(refImg, kOfxImagePropData, 0, &rPtr);
+                    gSuites.prop->propGetInt(refImg, kOfxImagePropRowBytes, 0, &rRB);
+                    gSuites.prop->propGetIntN(refImg, kOfxImagePropBounds, 4, rB);
+                    gSuites.prop->propGetString(refImg, kOfxImageEffectPropPixelDepth, 0, &rDepth);
+                    PixelDepth rpd = parsePixelDepth(rDepth);
+                    int rw = rB[2] - rB[0], rh = rB[3] - rB[1];
+                    if (rPtr && rw > 0 && rh > 0 && rpd != PixelDepth::Unknown) {
+                        cv::Mat rLum;
+                        downsampleOfxToBase(static_cast<const uint8_t*>(rPtr), rRB, rpd, rw, rh, flipY, 128, refRgb32f, rLum);
+                    }
+                    gSuites.effect->clipReleaseImage(refImg);
+                }
+            }
+        }
+        auto* data = getInstData(inst);
+        if (refRgb32f.empty()) {
+            std::string refPath = gSuites.getString(pSet, kRefPath);
+            if (!refPath.empty() && data) {
+                std::error_code ec;
+                int64_t mtime = fs::exists(refPath, ec)
+                    ? static_cast<int64_t>(fs::last_write_time(refPath, ec).time_since_epoch().count()) : 0;
+                std::lock_guard<std::mutex> lk(data->mtx);
+                if (data->cachedRefPath != refPath || data->cachedRefMtime != mtime || data->cachedRefImg.empty()) {
+                    std::string err;
+                    data->cachedRefImg = loadReferenceImage(refPath, 512, &err);
+                    data->cachedRefPath = refPath;
+                    data->cachedRefMtime = mtime;
+                }
+                refRgb32f = data->cachedRefImg;
+            }
+        }
+
+        const int methodIdx = std::clamp(gSuites.getInt(pSet, kMethod, time, 0), 0, 2);
+        const float guard   = static_cast<float>(gSuites.getDouble(pSet, kGamutGuard, time, 0.50));
+        PaletteParams pp;
+        pp.method            = static_cast<PaletteMethod>(methodIdx);
+        pp.lumaStrength      = static_cast<float>(gSuites.getDouble(pSet, kLumaStrength, time, 0.75));
+        pp.chromaStrength    = static_cast<float>(gSuites.getDouble(pSet, kChromaStrength, time, 0.85));
+        pp.gamutGuard        = guard;
+        pp.protectPeople     = static_cast<float>(gSuites.getDouble(pSet, kProtectPeople, time, 0.0));
+        pp.masterMix         = mixCheck;
+        pp.skin.toneCorrect  = static_cast<float>(gSuites.getDouble(pSet, kSkinCorrect, time, 0.0));
+        pp.skin.warmthRosy   = static_cast<float>(gSuites.getDouble(pSet, kSkinWarmRosy, time, 0.0));
+        pp.skin.richness     = static_cast<float>(gSuites.getDouble(pSet, kSkinRichness, time, 0.0));
+        pp.skin.uniformity   = static_cast<float>(gSuites.getDouble(pSet, kSkinUniformity, time, 0.0));
+        pp.skin.lumaLift     = static_cast<float>(gSuites.getDouble(pSet, kSkinLumaLift, time, 0.0));
+        pp.skin.aiPeopleOnly = (gSuites.getInt(pSet, kSkinAiOnly, time, 0) != 0);
+
+        if (refRgb32f.empty() && !pp.skin.isActive()) {
+            copyOfxPassThrough(static_cast<const uint8_t*>(srcPtr), srcRB, static_cast<uint8_t*>(dstPtr), dstRB, pd, w, h);
+            gSuites.effect->clipReleaseImage(srcImg);
+            gSuites.effect->clipReleaseImage(dstImg);
+            return kOfxStatOK;
+        }
+
+        Lut3D lut;
+        if (refRgb32f.empty()) {
+            lut = buildIdentityLut(17);
+            if (data) { std::lock_guard<std::mutex> lk(data->mtx); data->cachedLut = lut; }
+        } else {
+            const int guardQ = static_cast<int>(std::lround(guard * 100.0f));
+            const bool lockSrc = (gSuites.getInt(pSet, kLockSource, time, 1) != 0);
+            const uint64_t refH = hashSmallRgb(refRgb32f);
+            bool needThumb = true;
+            if (data && lockSrc) { std::lock_guard<std::mutex> lk(data->mtx); needThumb = !data->hasLockedSrc; }
+            cv::Mat thumbRgb, thumbLum;
+            if (needThumb) {
+                downsampleOfxToBase(static_cast<const uint8_t*>(srcPtr), srcRB, pd, w, h, flipY, 64, thumbRgb, thumbLum);
+            }
+            if (data) {
+                std::lock_guard<std::mutex> lk(data->mtx);
+                cv::Mat sampleSrc; uint64_t srcH = 0;
+                if (lockSrc) {
+                    if (!data->hasLockedSrc) {
+                        data->lockedSrcThumb = thumbRgb;
+                        data->lockedSrcHash = hashSmallRgb(thumbRgb);
+                        data->hasLockedSrc = true;
+                    }
+                    sampleSrc = data->lockedSrcThumb; srcH = data->lockedSrcHash;
+                } else {
+                    sampleSrc = thumbRgb; srcH = hashSmallRgb(thumbRgb);
+                }
+                if (!data->cachedLut.valid() || data->lutKeySrcHash != srcH || data->lutKeyRefHash != refH ||
+                    data->lutKeyMethod != methodIdx || data->lutKeyGuardQ != guardQ) {
+                    data->cachedLut = solvePaletteLut(sampleSrc, refRgb32f, static_cast<PaletteMethod>(methodIdx), guard, 17);
+                    data->lutKeySrcHash = srcH; data->lutKeyRefHash = refH;
+                    data->lutKeyMethod = methodIdx; data->lutKeyGuardQ = guardQ;
+                }
+                lut = data->cachedLut;
+            } else {
+                lut = solvePaletteLut(thumbRgb, refRgb32f, static_cast<PaletteMethod>(methodIdx), guard, 17);
+            }
+        }
+
+        const bool needsPpl = (pp.protectPeople > 0.001f || (pp.skin.aiPeopleOnly && pp.skin.isActive()));
+        const ComputeBackend backend = static_cast<ComputeBackend>(std::clamp(gSuites.getInt(pSet, kBackend, time, 0), 0, 3));
+        const float snap = static_cast<float>(gSuites.getDouble(pSet, kEdgeSnap, time, 0.65));
+
+        // PRIMARY HARDWARE GPU PATH FOR CPU-ONLY OFX HOSTS (e.g. Lightworks 2026!)
+        if (backend != ComputeBackend::CpuOnly) {
+            auto fetchPpl = [&](const cv::Mat& smallRgb, const cv::Mat& smallLuma) -> cv::Mat {
+                InferenceRequest req;
+                req.kind = ModelKind::VideoHuman;
+                req.backend = backend;
+                req.modelsDir = gSuites.getString(pSet, kModelsDir);
+                req.depthLongSide = 384; // Fast RVM video resolution (~7ms CPU); GPU Guided Filter snaps to 4K!
+                req.frameIndex = static_cast<int>(std::lround(time));
+                req.frameStride = std::clamp(gSuites.getInt(pSet, kFrameStride, time, 0), 0, 2) + 1;
+                req.useDiskCache = (gSuites.getInt(pSet, kUseDiskCache, time, 0) != 0);
+                const uint64_t fHash = KinemaCore::computeFrameHash(smallLuma);
+                if (data) {
+                    std::lock_guard<std::mutex> lk(data->mtx);
+                    if (!data->glCachedPeopleRaw.empty() &&
+                        data->glPplFrameIdx == req.frameIndex &&
+                        data->glPplHash == fHash) {
+                        return data->glCachedPeopleRaw;
+                    }
+                }
+                InferenceOutput pInf = KinemaCore::instance().getOrInfer(smallRgb, smallLuma, req);
+                if (pInf.ok && !pInf.matte32f.empty()) {
+                    if (data) {
+                        std::lock_guard<std::mutex> lk(data->mtx);
+                        data->glCachedPeopleRaw = pInf.matte32f;
+                        data->glPplFrameIdx = req.frameIndex;
+                        data->glPplHash = fHash;
+                    }
+                    return pInf.matte32f;
+                }
+                return {};
+            };
+
+            double upMs = 0.0, aiMs = 0.0, gpuMs = 0.0, rdMs = 0.0;
+            if (KinemaGL::instance().renderPaletteCpuOffload(
+                    static_cast<const uint8_t*>(srcPtr), srcRB,
+                    static_cast<uint8_t*>(dstPtr), dstRB,
+                    pd, w, h, flipY, lut, pp, viewModeCheck, snap,
+                    needsPpl ? 384 : 0, fetchPpl, &upMs, &aiMs, &gpuMs, &rdMs)) {
+                gSuites.effect->clipReleaseImage(srcImg);
+                gSuites.effect->clipReleaseImage(dstImg);
+                if (std::getenv("KINEMA_DIAG_LOG")) {
+                    const double totMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tPalStart).count();
+                    const char* dTag = (pd == PixelDepth::Float32) ? "F32" : (pd == PixelDepth::Short16 ? "U16" : "U8");
+                    if (FILE* f = std::fopen("/tmp/kinema_diag.txt", "a")) {
+                        std::fprintf(f, "[Palette] GPU(EGL) %.1fms [up %.1f + AI %.1f + gpu %.1f + rd %.1f] %dx%d %s\n",
+                                     totMs, upMs, aiMs, gpuMs, rdMs, w, h, dTag);
+                        std::fclose(f);
+                    }
+                }
+                return kOfxStatOK;
+            }
+        }
+
+        if (viewModeCheck != 4) {
+            GuidedCoeffs guidedPpl;
+            if (needsPpl) {
+                cv::Mat smallRgb, smallLuma;
+                downsampleOfxToBase(static_cast<const uint8_t*>(srcPtr), srcRB, pd, w, h, flipY, 640, smallRgb, smallLuma);
+                InferenceRequest req;
+                req.kind = ModelKind::VideoHuman;
+                req.backend = backend;
+                req.modelsDir = gSuites.getString(pSet, kModelsDir);
+                req.frameIndex = static_cast<int>(std::lround(time));
+                req.frameStride = std::clamp(gSuites.getInt(pSet, kFrameStride, time, 0), 0, 2) + 1;
+                req.useDiskCache = (gSuites.getInt(pSet, kUseDiskCache, time, 0) != 0);
+                const int snapQ = static_cast<int>(std::lround(snap * 100.0f));
+                const uint64_t fHash = KinemaCore::computeFrameHash(smallLuma);
+                bool hit = false;
+                if (data) {
+                    std::lock_guard<std::mutex> lk(data->mtx);
+                    if (data->gcCachedPeople.valid() && data->gcPplFrameIdx == req.frameIndex &&
+                        data->gcPplHash == fHash && data->gcPplSnapQ == snapQ) {
+                        guidedPpl = data->gcCachedPeople; hit = true;
+                    }
+                }
+                if (!hit) {
+                    InferenceOutput pInf = KinemaCore::instance().getOrInfer(smallRgb, smallLuma, req);
+                    if (pInf.ok && !pInf.matte32f.empty()) {
+                        guidedPpl = computeGuidedCoeffs(pInf.matte32f, smallLuma, snap);
+                        if (data) {
+                            std::lock_guard<std::mutex> lk(data->mtx);
+                            data->gcCachedPeople = guidedPpl; data->gcPplFrameIdx = req.frameIndex;
+                            data->gcPplHash = fHash; data->gcPplSnapQ = snapQ;
+                        }
+                    }
+                }
+            }
+
+            applyPaletteDirectOfx(static_cast<const uint8_t*>(srcPtr), srcRB,
+                                  static_cast<uint8_t*>(dstPtr), dstRB,
+                                  pd, w, h, flipY, lut, pp, viewModeCheck,
+                                  guidedPpl.valid() ? &guidedPpl : nullptr);
+            gSuites.effect->clipReleaseImage(srcImg);
+            gSuites.effect->clipReleaseImage(dstImg);
+            if (std::getenv("KINEMA_DIAG_LOG")) {
+                const double totMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tPalStart).count();
+                if (FILE* f = std::fopen("/tmp/kinema_diag.txt", "a")) {
+                    std::fprintf(f, "[Palette] FastCPU %.1fms %dx%d\n", totMs, w, h);
+                    std::fclose(f);
+                }
+            }
+            return kOfxStatOK;
+        }
+    }
+
     cv::Mat rgb32f, luma32f, alpha32f;
     ofxToFloatFrames(static_cast<const uint8_t*>(srcPtr), srcRB, pd, w, h, flipY, rgb32f, luma32f, alpha32f);
 
@@ -624,6 +1092,16 @@ OfxStatus pluginMain(const char* action, const void* handle,
     if (std::strcmp(action, kOfxImageEffectActionDescribeInContext) == 0) return onDescribeInContext(eff, inArgs);
     if (std::strcmp(action, kOfxActionCreateInstance) == 0) return onCreateInstance(eff);
     if (std::strcmp(action, kOfxActionDestroyInstance) == 0) return onDestroyInstance(eff);
+    if (HostSuites::isOpenGLAttachAction(action)) {
+        if (auto* d = getInstData(eff)) d->glAttached = true;
+        KinemaGL::instance().ensureReady();
+        return kOfxStatOK;
+    }
+    if (HostSuites::isOpenGLDetachAction(action)) {
+        if (auto* d = getInstData(eff)) d->glAttached = false;
+        KinemaGL::instance().onContextDetached();
+        return kOfxStatOK;
+    }
     if (std::strcmp(action, kOfxActionInstanceChanged) == 0) return onInstanceChanged(eff, inArgs);
     if (std::strcmp(action, kOfxImageEffectActionRender) == 0) return onRender(eff, inArgs);
     return kOfxStatReplyDefault;

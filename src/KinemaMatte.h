@@ -34,6 +34,24 @@ void copyOfxPassThrough(const uint8_t* srcData, int srcRowBytes,
                         uint8_t* dstData, int dstRowBytes, PixelDepth depth,
                         int w, int h);
 
+// Fast direct downsample straight from OpenFX RGBA buffer to a compact top-down working base
+// (e.g. <= 960px long side -> ~1.5 ms at 4K instead of allocating 166 MB full-res float frames!).
+void downsampleOfxToBase(const uint8_t* srcData, int srcRowBytes, PixelDepth depth,
+                         int srcW, int srcH, bool flipY, int maxLongSide,
+                         cv::Mat& outRgb32f, cv::Mat& outLuma32f);
+
+// Compact low-res He & Sun (2015) Fast Guided Filter linear coefficients (<= 640px).
+// Evaluates pixel-sharp full-res depth INLINE inside fused shaders with ZERO full-res 4K depth buffer!
+struct GuidedCoeffs {
+    cv::Mat rawMatte; // model-res CV_32FC1
+    cv::Mat meanA;    // <= 640px CV_32FC1
+    cv::Mat meanB;    // <= 640px CV_32FC1
+    float snap = 0.0f;
+    bool valid() const { return !rawMatte.empty(); }
+};
+
+GuidedCoeffs computeGuidedCoeffs(const cv::Mat& rawMatte32f, const cv::Mat& baseLuma32f, float edgeSnap);
+
 // Guided-filter edge-aware upsampling of model-res matte to full video resolution.
 cv::Mat refineMatteWithGuide(const cv::Mat& rawMatte32f, const cv::Mat& lumaGuide32f, float edgeSnap);
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "KinemaMatte.h"
 #include <opencv2/core.hpp>
 
 namespace kinema {
@@ -124,5 +125,19 @@ struct CinematicHazeCache {
 cv::Mat renderCinematicHaze(const cv::Mat& rgb32f, const cv::Mat& effectiveDepth32f,
                             const CinematicHazeParams& p, cv::Mat* outBloomOnly = nullptr,
                             CinematicHazeCache* cache = nullptr, uint64_t frameHash = 0);
+
+// Zero-copy direct single-pass OpenFX CPU renderer for Kinema Look:
+// Reads directly from srcData and writes directly to dstData (eliminates ~400 MB of 4K float allocations!),
+// builds Bloom/Halation/MF pyramids directly from the compact <=960px baseRgb, and evaluates Fast Guided
+// Depth inline per pixel! Handles View Modes 0 (Final), 1 (Depth), 2 (Bloom), and 3 (Split).
+void renderCinematicHazeDirectOfx(const uint8_t* srcData, int srcRowBytes,
+                                  uint8_t* dstData, int dstRowBytes,
+                                  PixelDepth depth, int w, int h, bool flipY,
+                                  const cv::Mat& baseRgb32f,
+                                  const GuidedCoeffs* guidedDepth,
+                                  const CinematicHazeParams& p,
+                                  int viewMode,
+                                  CinematicHazeCache* cache = nullptr,
+                                  uint64_t frameHash = 0);
 
 } // namespace kinema

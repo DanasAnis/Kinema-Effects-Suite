@@ -137,6 +137,158 @@ void copyOfxPassThrough(const uint8_t* srcData, int srcRowBytes,
     }
 }
 
+void downsampleOfxToBase(const uint8_t* srcData, int srcRowBytes, PixelDepth depth,
+                         int srcW, int srcH, bool flipY, int maxLongSide,
+                         cv::Mat& outRgb32f, cv::Mat& outLuma32f) {
+    const int longSide = std::max(srcW, srcH);
+    int dstW = srcW, dstH = srcH;
+    if (longSide > maxLongSide && maxLongSide >= 64) {
+        const float sc = static_cast<float>(maxLongSide) / static_cast<float>(longSide);
+        dstW = std::max(32, static_cast<int>(std::lround(srcW * sc)));
+        dstH = std::max(32, static_cast<int>(std::lround(srcH * sc)));
+    }
+    outRgb32f.create(dstH, dstW, CV_32FC3);
+    outLuma32f.create(dstH, dstW, CV_32FC1);
+
+    const float scaleX = static_cast<float>(srcW) / static_cast<float>(dstW);
+    const float scaleY = static_cast<float>(srcH) / static_cast<float>(dstH);
+    const bool box2x2 = (scaleX >= 1.75f && scaleY >= 1.75f);
+
+    std::vector<int> sx0(dstW), sx1(dstW);
+    for (int x = 0; x < dstW; ++x) {
+        int a = static_cast<int>(x * scaleX);
+        int b = std::min(srcW - 1, static_cast<int>((x + 0.5f) * scaleX));
+        sx0[x] = std::min(srcW - 1, a);
+        sx1[x] = b;
+    }
+
+    cv::parallel_for_(cv::Range(0, dstH), [&](const cv::Range& range) {
+        for (int y = range.start; y < range.end; ++y) {
+            int syA = std::min(srcH - 1, static_cast<int>(y * scaleY));
+            int syB = box2x2 ? std::min(srcH - 1, static_cast<int>((y + 0.5f) * scaleY)) : syA;
+            int rowIdxA = flipY ? (srcH - 1 - syA) : syA;
+            int rowIdxB = flipY ? (srcH - 1 - syB) : syB;
+            const uint8_t* rA = rowPtrC(srcData, rowIdxA, srcRowBytes);
+            const uint8_t* rB = rowPtrC(srcData, rowIdxB, srcRowBytes);
+            cv::Vec3f* rgbRow = outRgb32f.ptr<cv::Vec3f>(y);
+            float* lumRow     = outLuma32f.ptr<float>(y);
+
+            if (depth == PixelDepth::Float32) {
+                const float* fA = reinterpret_cast<const float*>(rA);
+                const float* fB = reinterpret_cast<const float*>(rB);
+                for (int x = 0; x < dstW; ++x) {
+                    float r, g, b;
+                    int x0 = sx0[x] * 4;
+                    if (box2x2) {
+                        int x1 = sx1[x] * 4;
+                        r = 0.25f * (fA[x0]     + fA[x1]     + fB[x0]     + fB[x1]);
+                        g = 0.25f * (fA[x0 + 1] + fA[x1 + 1] + fB[x0 + 1] + fB[x1 + 1]);
+                        b = 0.25f * (fA[x0 + 2] + fA[x1 + 2] + fB[x0 + 2] + fB[x1 + 2]);
+                    } else {
+                        r = fA[x0]; g = fA[x0 + 1]; b = fA[x0 + 2];
+                    }
+                    rgbRow[x] = cv::Vec3f(r, g, b);
+                    float rc = (r < 0.0f) ? 0.0f : ((r > 1.0f) ? 1.0f : r);
+                    float gc = (g < 0.0f) ? 0.0f : ((g > 1.0f) ? 1.0f : g);
+                    float bc = (b < 0.0f) ? 0.0f : ((b > 1.0f) ? 1.0f : b);
+                    lumRow[x] = 0.2126f * rc + 0.7152f * gc + 0.0722f * bc;
+                }
+            } else if (depth == PixelDepth::Short16) {
+                const uint16_t* sA = reinterpret_cast<const uint16_t*>(rA);
+                const uint16_t* sB = reinterpret_cast<const uint16_t*>(rB);
+                constexpr float inv1 = 1.0f / 65535.0f;
+                constexpr float inv4 = 0.25f / 65535.0f;
+                for (int x = 0; x < dstW; ++x) {
+                    float r, g, b;
+                    int x0 = sx0[x] * 4;
+                    if (box2x2) {
+                        int x1 = sx1[x] * 4;
+                        r = (static_cast<float>(sA[x0])     + sA[x1]     + sB[x0]     + sB[x1])     * inv4;
+                        g = (static_cast<float>(sA[x0 + 1]) + sA[x1 + 1] + sB[x0 + 1] + sB[x1 + 1]) * inv4;
+                        b = (static_cast<float>(sA[x0 + 2]) + sA[x1 + 2] + sB[x0 + 2] + sB[x1 + 2]) * inv4;
+                    } else {
+                        r = sA[x0] * inv1; g = sA[x0 + 1] * inv1; b = sA[x0 + 2] * inv1;
+                    }
+                    rgbRow[x] = cv::Vec3f(r, g, b);
+                    lumRow[x] = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                }
+            } else {
+                constexpr float inv1 = 1.0f / 255.0f;
+                constexpr float inv4 = 0.25f / 255.0f;
+                for (int x = 0; x < dstW; ++x) {
+                    float r, g, b;
+                    int x0 = sx0[x] * 4;
+                    if (box2x2) {
+                        int x1 = sx1[x] * 4;
+                        r = (static_cast<float>(rA[x0])     + rA[x1]     + rB[x0]     + rB[x1])     * inv4;
+                        g = (static_cast<float>(rA[x0 + 1]) + rA[x1 + 1] + rB[x0 + 1] + rB[x1 + 1]) * inv4;
+                        b = (static_cast<float>(rA[x0 + 2]) + rA[x1 + 2] + rB[x0 + 2] + rB[x1 + 2]) * inv4;
+                    } else {
+                        r = rA[x0] * inv1; g = rA[x0 + 1] * inv1; b = rA[x0 + 2] * inv1;
+                    }
+                    rgbRow[x] = cv::Vec3f(r, g, b);
+                    lumRow[x] = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                }
+            }
+        }
+    });
+}
+
+GuidedCoeffs computeGuidedCoeffs(const cv::Mat& rawMatte32f, const cv::Mat& baseLuma32f, float edgeSnap) {
+    GuidedCoeffs gc;
+    if (rawMatte32f.empty()) return gc;
+    gc.rawMatte = rawMatte32f;
+    gc.snap = std::max(0.0f, std::min(1.0f, edgeSnap));
+    if (gc.snap <= 0.005f || baseLuma32f.empty()) return gc;
+
+    const int fullW = baseLuma32f.cols;
+    const int fullH = baseLuma32f.rows;
+    const int longSide = std::max(fullW, fullH);
+    int subW = fullW, subH = fullH;
+    if (longSide > 640) {
+        const float sc = 640.0f / static_cast<float>(longSide);
+        subW = std::max(32, static_cast<int>(std::lround(fullW * sc)));
+        subH = std::max(32, static_cast<int>(std::lround(fullH * sc)));
+    }
+
+    cv::Mat guideW = baseLuma32f;
+    if (subW != fullW || subH != fullH) {
+        cv::resize(baseLuma32f, guideW, cv::Size(subW, subH), 0.0, 0.0, cv::INTER_AREA);
+    }
+
+    cv::Mat matteW;
+    if (rawMatte32f.cols == subW && rawMatte32f.rows == subH) {
+        matteW = rawMatte32f;
+    } else {
+        int interp = (subW < rawMatte32f.cols || subH < rawMatte32f.rows) ? cv::INTER_AREA : cv::INTER_LINEAR;
+        cv::resize(rawMatte32f, matteW, cv::Size(subW, subH), 0.0, 0.0, interp);
+    }
+
+    const int workLong = std::max(subW, subH);
+    int r = std::max(2, std::min(12, static_cast<int>(std::lround(workLong * (0.005f + 0.007f * gc.snap)))));
+    const cv::Size ksize(2 * r + 1, 2 * r + 1);
+    const float eps = 0.012f * (1.0f - gc.snap) + 0.0008f * gc.snap;
+
+    cv::Mat meanI, meanP, corrI, corrIP;
+    cv::boxFilter(guideW, meanI, CV_32F, ksize, cv::Point(-1, -1), true, cv::BORDER_REPLICATE);
+    cv::boxFilter(matteW, meanP, CV_32F, ksize, cv::Point(-1, -1), true, cv::BORDER_REPLICATE);
+
+    cv::Mat II = guideW.mul(guideW);
+    cv::Mat IP = guideW.mul(matteW);
+    cv::boxFilter(II, corrI, CV_32F, ksize, cv::Point(-1, -1), true, cv::BORDER_REPLICATE);
+    cv::boxFilter(IP, corrIP, CV_32F, ksize, cv::Point(-1, -1), true, cv::BORDER_REPLICATE);
+
+    cv::Mat varI = corrI - meanI.mul(meanI);
+    cv::Mat covIP = corrIP - meanI.mul(meanP);
+
+    cv::Mat a = covIP / (varI + eps);
+    cv::Mat b = meanP - a.mul(meanI);
+
+    cv::boxFilter(a, gc.meanA, CV_32F, ksize, cv::Point(-1, -1), true, cv::BORDER_REPLICATE);
+    cv::boxFilter(b, gc.meanB, CV_32F, ksize, cv::Point(-1, -1), true, cv::BORDER_REPLICATE);
+    return gc;
+}
+
 cv::Mat simplifyDepthCinemaPlanes(const cv::Mat& depth32f) {
     if (depth32f.empty()) return depth32f;
     const int w = depth32f.cols;

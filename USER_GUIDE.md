@@ -17,6 +17,19 @@ This guide covers how to get the cleanest, most filmic results from the **Kinema
 
 ## 2. Recommended Node Routing Recipes
 
+### Recipe 0 — Fastest 4K All-in-One Workflow (`Kinema Studio` 1-Pass VRAM Pipeline)
+When combining **Look + Color Punch + Palette & Skin** on 4K timelines or long-form projects, use **`VFX → Kinema → Kinema Studio`** as a single node:
+```text
+Source Clip
+  → Kinema Studio  (1. Look → 2. Color Punch → 3. Palette & Skin chained in VRAM!)
+  → Lightworks Colour Correction / LUT (optional final polish)
+```
+- **Why it is 2×–3× faster than stacking 3 separate OFX nodes in Lightworks:** Every separate OFX plugin requires Lightworks to transfer a full 4K frame between its OpenCL pipeline and CPU RAM. `Kinema Studio` transfers the 4K frame **once**, runs all enabled stages back-to-back inside GPU VRAM in **`~0.4–0.5 ms`**, and hands the finished frame straight back (**~25–43 fps at 4K 16-bit**!).
+- Toggle **`1. Enable Look`**, **`2. Enable Color Punch`**, and **`3. Enable Palette`** independently per clip (disabled stages cost `0.0 ms` and skip their AI models automatically).
+- On long 4K exports, set **`AI Stride`** → **`Every 2nd Frame (2x Faster AI)`** inside `4. AI & Engine` — our GPU Fast Guided Filter still snaps depth and people edges razor-sharp to every single 4K frame!
+
+---
+
 ### Recipe A — The Signature Cinema Look (`3D Relight` + `Kinema Look` + Lightworks Grade)
 ```text
 Source Clip

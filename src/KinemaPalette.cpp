@@ -767,23 +767,29 @@ cv::Mat applyPaletteLut(const cv::Mat& srcRgb32f, const Lut3D& lut,
     const bool hasPplMat  = (!peopleMatte32f.empty() && peopleMatte32f.cols == w && peopleMatte32f.rows == h);
     const bool needPerPixelPpl = (hasPplMat && (pplProt > 0.001f || (skinActive && p.skin.aiPeopleOnly)));
 
-    // Always pre-bake background LUT (pplRaw == 0) so even with AI People Skin Protect active,
-    // ~75-90% of background pixels take the 1-lookup trilinear fast path (zero per-pixel Oklab/pow/cbrt)!
-    Lut3D baked = lut;
+    // Pre-bake Background LUT (ppl=0) AND optional People LUT (ppl=1) -> ZERO per-pixel Oklab/pow/cbrt!
+    Lut3D bakedBg = lut;
+    Lut3D bakedPpl;
     {
         const int N = lut.size;
         const float inv = 1.0f / static_cast<float>(N - 1);
         const bool bakeSkinInBg = (skinActive && (!needPerPixelPpl || !p.skin.aiPeopleOnly));
+        const float pplChroma = chromaAmt * (1.0f - 0.78f * pplProt);
+        const float pplLuma   = lumaAmt   * (1.0f - 0.25f * pplProt);
+        if (needPerPixelPpl) bakedPpl = lut;
         for (int b = 0; b < N; ++b) {
             for (int g = 0; g < N; ++g) {
                 for (int r = 0; r < N; ++r) {
                     size_t id = static_cast<size_t>((b * N + g) * N + r);
                     cv::Vec3f orig(r * inv, g * inv, b * inv);
-                    cv::Vec3f c = blendLumaChroma(orig, lut.data[id], lumaAmt, chromaAmt, 1.0f);
-                    if (bakeSkinInBg) {
-                        c = applySkinTonePerfectorSrgb(c, p.skin, 1.0f);
+                    cv::Vec3f cBg = blendLumaChroma(orig, lut.data[id], lumaAmt, chromaAmt, 1.0f);
+                    if (bakeSkinInBg) cBg = applySkinTonePerfectorSrgb(cBg, p.skin, 1.0f);
+                    bakedBg.data[id] = orig * (1.0f - mixAmt) + cBg * mixAmt;
+                    if (needPerPixelPpl) {
+                        cv::Vec3f cP = blendLumaChroma(orig, lut.data[id], pplLuma, pplChroma, 1.0f);
+                        if (skinActive) cP = applySkinTonePerfectorSrgb(cP, p.skin, 1.0f);
+                        bakedPpl.data[id] = orig * (1.0f - mixAmt) + cP * mixAmt;
                     }
-                    baked.data[id] = orig * (1.0f - mixAmt) + c * mixAmt;
                 }
             }
         }
@@ -796,25 +802,206 @@ cv::Mat applyPaletteLut(const cv::Mat& srcRgb32f, const Lut3D& lut,
             const float* pRow     = needPerPixelPpl ? peopleMatte32f.ptr<float>(y) : nullptr;
             cv::Vec3f* oRow       = out.ptr<cv::Vec3f>(y);
             for (int x = 0; x < w; ++x) {
-                if (!needPerPixelPpl || pRow[x] <= 0.002f) {
-                    oRow[x] = sampleLutTrilinear(baked, sRow[x]);
+                if (!needPerPixelPpl) {
+                    oRow[x] = sampleLutTrilinear(bakedBg, sRow[x]);
                 } else {
-                    cv::Vec3f mapped = sampleLutTrilinear(lut, sRow[x]);
-                    float pplRaw = clamp01(pRow[x]);
-                    float pm = pplRaw * pplProt;
-                    float localChroma = chromaAmt * (1.0f - 0.78f * pm);
-                    float localLuma   = lumaAmt   * (1.0f - 0.25f * pm);
-                    cv::Vec3f c = blendLumaChroma(sRow[x], mapped, localLuma, localChroma, 1.0f);
-                    if (skinActive) {
-                        float skinGate = p.skin.aiPeopleOnly ? pplRaw : 1.0f;
-                        c = applySkinTonePerfectorSrgb(c, p.skin, skinGate);
+                    float ppl = clamp01(pRow[x]);
+                    if (ppl <= 0.002f) {
+                        oRow[x] = sampleLutTrilinear(bakedBg, sRow[x]);
+                    } else if (ppl >= 0.998f) {
+                        oRow[x] = sampleLutTrilinear(bakedPpl, sRow[x]);
+                    } else {
+                        cv::Vec3f c0 = sampleLutTrilinear(bakedBg, sRow[x]);
+                        cv::Vec3f c1 = sampleLutTrilinear(bakedPpl, sRow[x]);
+                        oRow[x] = c0 * (1.0f - ppl) + c1 * ppl;
                     }
-                    oRow[x] = sRow[x] * (1.0f - mixAmt) + c * mixAmt;
                 }
             }
         }
     });
     return out;
+}
+
+void applyPaletteDirectOfx(const uint8_t* srcData, int srcRowBytes,
+                           uint8_t* dstData, int dstRowBytes,
+                           PixelDepth depth, int w, int h, bool flipY,
+                           const Lut3D& lut, const PaletteParams& p,
+                           int viewMode,
+                           const GuidedCoeffs* guidedPeople) {
+    if (!lut.valid() || w <= 0 || h <= 0) {
+        copyOfxPassThrough(srcData, srcRowBytes, dstData, dstRowBytes, depth, w, h);
+        return;
+    }
+
+    const float lumaAmt   = clamp01(p.lumaStrength);
+    const float chromaAmt = clamp01(p.chromaStrength);
+    const float mixAmt    = clamp01(p.masterMix);
+    const float pplProt   = clamp01(p.protectPeople);
+    const bool skinActive = p.skin.isActive();
+    const bool hasPpl     = (guidedPeople && guidedPeople->valid());
+    const bool needPpl    = hasPpl && (pplProt > 0.001f || (skinActive && p.skin.aiPeopleOnly));
+    const bool hasGuideAB = needPpl && (guidedPeople->snap > 0.005f) &&
+                            !guidedPeople->meanA.empty() && !guidedPeople->meanB.empty();
+
+    // Dual Pre-Baked 17^3 LUTs (Background + People) -> ~0.15ms setup, ZERO per-pixel Oklab/pow/cbrt!
+    Lut3D bakedBg = lut;
+    Lut3D bakedPpl;
+    {
+        const int N = lut.size;
+        const float inv = 1.0f / static_cast<float>(N - 1);
+        const bool bakeSkinInBg = (skinActive && (!needPpl || !p.skin.aiPeopleOnly));
+        const float pplChroma = chromaAmt * (1.0f - 0.78f * pplProt);
+        const float pplLuma   = lumaAmt   * (1.0f - 0.25f * pplProt);
+        if (needPpl) bakedPpl = lut;
+        for (int b = 0; b < N; ++b) {
+            for (int g = 0; g < N; ++g) {
+                for (int r = 0; r < N; ++r) {
+                    size_t id = static_cast<size_t>((b * N + g) * N + r);
+                    cv::Vec3f orig(r * inv, g * inv, b * inv);
+                    cv::Vec3f cBg = blendLumaChroma(orig, lut.data[id], lumaAmt, chromaAmt, 1.0f);
+                    if (bakeSkinInBg) cBg = applySkinTonePerfectorSrgb(cBg, p.skin, 1.0f);
+                    bakedBg.data[id] = orig * (1.0f - mixAmt) + cBg * mixAmt;
+                    if (needPpl) {
+                        cv::Vec3f cP = blendLumaChroma(orig, lut.data[id], pplLuma, pplChroma, 1.0f);
+                        if (skinActive) cP = applySkinTonePerfectorSrgb(cP, p.skin, 1.0f);
+                        bakedPpl.data[id] = orig * (1.0f - mixAmt) + cP * mixAmt;
+                    }
+                }
+            }
+        }
+    }
+
+    // Collapse Guided People matte into ONE compact (effA, effB) pair
+    cv::Mat effA, effB;
+    std::vector<int> px0, px1;
+    std::vector<float> pfx;
+    float pScaleY = 1.0f;
+    int pH = 0;
+    if (needPpl) {
+        if (hasGuideAB) {
+            const float gSnap = guidedPeople->snap;
+            const float gInvSnap = 1.0f - gSnap;
+            cv::Mat rawAligned;
+            if (guidedPeople->rawMatte.size() == guidedPeople->meanA.size()) {
+                rawAligned = guidedPeople->rawMatte;
+            } else {
+                cv::resize(guidedPeople->rawMatte, rawAligned, guidedPeople->meanA.size(), 0.0, 0.0, cv::INTER_LINEAR);
+            }
+            effA = guidedPeople->meanA * gSnap;
+            cv::addWeighted(guidedPeople->meanB, gSnap, rawAligned, gInvSnap, 0.0, effB);
+        } else {
+            effB = guidedPeople->rawMatte;
+        }
+        const int sW = effB.cols;
+        pH = effB.rows;
+        pScaleY = static_cast<float>(pH) / static_cast<float>(std::max(1, h));
+        const float scX = static_cast<float>(sW) / static_cast<float>(std::max(1, w));
+        px0.resize(w); px1.resize(w); pfx.resize(w);
+        for (int x = 0; x < w; ++x) {
+            float u = std::max(0.0f, std::min(static_cast<float>(sW - 1), (x + 0.5f) * scX - 0.5f));
+            int i0 = static_cast<int>(u);
+            px0[x] = i0; px1[x] = std::min(sW - 1, i0 + 1); pfx[x] = u - static_cast<float>(i0);
+        }
+    }
+
+    const int midX = w / 2;
+    const int pW = effB.empty() ? 1 : effB.cols;
+
+    auto processRow = [&](const cv::Vec3f& orig, float ppl) -> cv::Vec3f {
+        if (!needPpl || ppl <= 0.002f) {
+            return sampleLutTrilinear(bakedBg, orig);
+        }
+        if (ppl >= 0.998f) {
+            return sampleLutTrilinear(bakedPpl, orig);
+        }
+        cv::Vec3f c0 = sampleLutTrilinear(bakedBg, orig);
+        cv::Vec3f c1 = sampleLutTrilinear(bakedPpl, orig);
+        return c0 * (1.0f - ppl) + c1 * ppl;
+    };
+
+    cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
+        std::vector<float> vA(pW), vB(pW);
+        for (int y = range.start; y < range.end; ++y) {
+            const int ofxY = flipY ? (h - 1 - y) : y;
+            const uint8_t* sBytes = srcData + static_cast<ptrdiff_t>(ofxY) * static_cast<ptrdiff_t>(srcRowBytes);
+            uint8_t* dBytes       = dstData + static_cast<ptrdiff_t>(ofxY) * static_cast<ptrdiff_t>(dstRowBytes);
+
+            if (needPpl) {
+                float pv = std::max(0.0f, std::min(static_cast<float>(pH - 1), (y + 0.5f) * pScaleY - 0.5f));
+                int py0 = static_cast<int>(pv), py1 = std::min(pH - 1, py0 + 1);
+                float pfy = pv - static_cast<float>(py0), pfy1 = 1.0f - pfy;
+                const float* b0 = effB.ptr<float>(py0);
+                const float* b1 = effB.ptr<float>(py1);
+                for (int i = 0; i < pW; ++i) vB[i] = b0[i] * pfy1 + b1[i] * pfy;
+                if (hasGuideAB) {
+                    const float* a0 = effA.ptr<float>(py0);
+                    const float* a1 = effA.ptr<float>(py1);
+                    for (int i = 0; i < pW; ++i) vA[i] = a0[i] * pfy1 + a1[i] * pfy;
+                }
+            }
+
+            auto evalPpl = [&](int x, const cv::Vec3f& orig) -> float {
+                if (!needPpl) return 0.0f;
+                int i0 = px0[x], i1 = px1[x];
+                float t = pfx[x];
+                float bv = vB[i0] + (vB[i1] - vB[i0]) * t;
+                if (hasGuideAB) {
+                    float av = vA[i0] + (vA[i1] - vA[i0]) * t;
+                    float lum = 0.2126f * clamp01(orig[0]) + 0.7152f * clamp01(orig[1]) + 0.0722f * clamp01(orig[2]);
+                    return clamp01(av * lum + bv);
+                }
+                return clamp01(bv);
+            };
+
+            const int xStart = (viewMode == 1) ? midX : 0;
+            if (depth == PixelDepth::Float32) {
+                const float* sF = reinterpret_cast<const float*>(sBytes);
+                float* dF = reinterpret_cast<float*>(dBytes);
+                if (xStart > 0) std::memcpy(dF, sF, static_cast<size_t>(xStart) * 4 * sizeof(float));
+                for (int x = xStart; x < w; ++x) {
+                    if (viewMode == 1 && x == midX) {
+                        dF[x * 4 + 0] = 0.95f; dF[x * 4 + 1] = 0.95f; dF[x * 4 + 2] = 0.95f; dF[x * 4 + 3] = sF[x * 4 + 3];
+                        continue;
+                    }
+                    cv::Vec3f orig(sF[x * 4 + 0], sF[x * 4 + 1], sF[x * 4 + 2]);
+                    cv::Vec3f outPx = processRow(orig, evalPpl(x, orig));
+                    dF[x * 4 + 0] = outPx[0]; dF[x * 4 + 1] = outPx[1]; dF[x * 4 + 2] = outPx[2]; dF[x * 4 + 3] = sF[x * 4 + 3];
+                }
+            } else if (depth == PixelDepth::Short16) {
+                const uint16_t* sS = reinterpret_cast<const uint16_t*>(sBytes);
+                uint16_t* dS = reinterpret_cast<uint16_t*>(dBytes);
+                constexpr float inv = 1.0f / 65535.0f;
+                if (xStart > 0) std::memcpy(dS, sS, static_cast<size_t>(xStart) * 4 * sizeof(uint16_t));
+                for (int x = xStart; x < w; ++x) {
+                    if (viewMode == 1 && x == midX) {
+                        dS[x * 4 + 0] = 62258; dS[x * 4 + 1] = 62258; dS[x * 4 + 2] = 62258; dS[x * 4 + 3] = sS[x * 4 + 3];
+                        continue;
+                    }
+                    cv::Vec3f orig(sS[x * 4 + 0] * inv, sS[x * 4 + 1] * inv, sS[x * 4 + 2] * inv);
+                    cv::Vec3f outPx = processRow(orig, evalPpl(x, orig));
+                    dS[x * 4 + 0] = static_cast<uint16_t>(clamp01(outPx[0]) * 65535.0f + 0.5f);
+                    dS[x * 4 + 1] = static_cast<uint16_t>(clamp01(outPx[1]) * 65535.0f + 0.5f);
+                    dS[x * 4 + 2] = static_cast<uint16_t>(clamp01(outPx[2]) * 65535.0f + 0.5f);
+                    dS[x * 4 + 3] = sS[x * 4 + 3];
+                }
+            } else {
+                constexpr float inv = 1.0f / 255.0f;
+                if (xStart > 0) std::memcpy(dBytes, sBytes, static_cast<size_t>(xStart) * 4);
+                for (int x = xStart; x < w; ++x) {
+                    if (viewMode == 1 && x == midX) {
+                        dBytes[x * 4 + 0] = 242; dBytes[x * 4 + 1] = 242; dBytes[x * 4 + 2] = 242; dBytes[x * 4 + 3] = sBytes[x * 4 + 3];
+                        continue;
+                    }
+                    cv::Vec3f orig(sBytes[x * 4 + 0] * inv, sBytes[x * 4 + 1] * inv, sBytes[x * 4 + 2] * inv);
+                    cv::Vec3f outPx = processRow(orig, evalPpl(x, orig));
+                    dBytes[x * 4 + 0] = static_cast<uint8_t>(clamp01(outPx[0]) * 255.0f + 0.5f);
+                    dBytes[x * 4 + 1] = static_cast<uint8_t>(clamp01(outPx[1]) * 255.0f + 0.5f);
+                    dBytes[x * 4 + 2] = static_cast<uint8_t>(clamp01(outPx[2]) * 255.0f + 0.5f);
+                    dBytes[x * 4 + 3] = sBytes[x * 4 + 3];
+                }
+            }
+        }
+    });
 }
 
 bool exportCubeLut(const std::string& outPath, const Lut3D& lut, const PaletteParams& p,

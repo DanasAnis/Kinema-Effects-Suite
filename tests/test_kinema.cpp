@@ -63,11 +63,11 @@ int main(int argc, char** argv) {
         }
         auto numFn = reinterpret_cast<int(*)()>(dlsym(h, "OfxGetNumberOfPlugins"));
         auto getFn = reinterpret_cast<OfxPlugin*(*)(int)>(dlsym(h, "OfxGetPlugin"));
-        if (!numFn || !getFn || numFn() != 8) {
-            std::cerr << "FAIL: Expected 8 OFX plugins, got " << (numFn ? numFn() : -1) << "\n";
+        if (!numFn || !getFn || numFn() != 9) {
+            std::cerr << "FAIL: Expected 9 OFX plugins, got " << (numFn ? numFn() : -1) << "\n";
             return 1;
         }
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < 9; ++i) {
             OfxPlugin* p = getFn(i);
             std::cout << "PASS: Plugin[" << i << "] -> " << p->pluginIdentifier
                       << " v" << p->pluginVersionMajor << "." << p->pluginVersionMinor << "\n";
