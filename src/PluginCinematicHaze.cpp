@@ -24,6 +24,7 @@ constexpr const char* kGrouping  = "Kinema";
 constexpr const char* kId        = "com.kinema.ofx.Look";
 
 constexpr const char* kFormatPreset   = "formatPreset";
+constexpr const char* kMaskSource     = "maskSource";
 constexpr const char* kExposureEV     = "exposureEV";
 constexpr const char* kWbTemp         = "wbTemp";
 constexpr const char* kWbTint         = "wbTint";
@@ -57,6 +58,8 @@ constexpr const char* kViewMode      = "viewMode";
 
 constexpr const char* kModelsDir     = "modelsDir";
 constexpr const char* kBrowseDirBtn  = "browseDirBtn";
+constexpr const char* kCustomFile    = "customModelFile";
+constexpr const char* kBrowseFileBtn = "browseFileBtn";
 constexpr const char* kBackend       = "computeBackend";
 constexpr const char* kDepthQuality  = "depthQuality";
 constexpr const char* kFrameStride   = "frameStride";
@@ -77,6 +80,7 @@ struct LookInstanceData {
     int      depthTempQ = -1;
     int      depthSnapQ = -1;
     int      depthProtectPpl = -1;
+    int      depthMaskMode = -1;
     cv::Mat  cachedEffDepth;
 
     // Bloom Pyramid & Medium Format Low-Pass cache
@@ -93,11 +97,19 @@ LookInstanceData* getInstData(OfxImageEffectHandle inst) {
 
 InferenceRequest readDepthReq(OfxParamSetHandle pSet, double time) {
     InferenceRequest r;
-    r.kind = ModelKind::Depth;
+    const int maskMode = std::clamp(gSuites.getInt(pSet, kMaskSource, time, 0), 0, 4);
+    if (maskMode == 2) {
+        r.kind = ModelKind::VideoHuman;
+    } else if (maskMode == 3) {
+        r.kind = ModelKind::Subject;
+    } else {
+        r.kind = ModelKind::Depth;
+    }
     r.backend = static_cast<ComputeBackend>(std::clamp(gSuites.getInt(pSet, kBackend, time, 0), 0, 3));
     r.modelsDir = gSuites.getString(pSet, kModelsDir);
-    int q = gSuites.getInt(pSet, kDepthQuality, time, 1);
-    r.depthLongSide = (q == 0) ? 364 : ((q == 2) ? 644 : 504);
+    r.customModelFile = gSuites.getString(pSet, kCustomFile);
+    int q = gSuites.getInt(pSet, kDepthQuality, time, 0);
+    r.depthLongSide = (q == 3) ? 252 : ((q == 0) ? 364 : ((q == 2) ? 644 : 504));
     r.skyToFar = true;
     r.frameIndex = static_cast<int>(std::lround(time));
     r.frameStride = std::clamp(gSuites.getInt(pSet, kFrameStride, time, 0), 0, 2) + 1;
@@ -159,6 +171,16 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff) {
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 4, "Vintage Soft Portrait");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
 
+    gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kMaskSource, &p);
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Mask / Depth");
+    gSuites.prop->propSetString(p, kOfxParamPropHint, 0, "Choose Cinema Planes (low-flicker depth), Full 3D Depth, fast AI People cutout, AI Subject cutout, or Off (zero AI)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "3D Depth (Cinema Planes)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "3D Depth (Full)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "AI People (Fast Video)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "AI Subject (BiRefNet)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 4, "Off (Optics & Film Only)");
+    gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+
     gSuites.defineDouble(pSet, kExposureEV, "Exposure",
                          "Highlight-safe filmic exposure (EV): cleanly lifts shadows and opens midtones via a photographic H&D curve without blowing out highlights",
                          0.0, -2.5, 2.5, -2.0, 2.0, true);
@@ -204,7 +226,7 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff) {
     gSuites.defineDouble(pSet, kLensVig,      "Vignette",      "Natural cos^4 medium-format / cinema lens illumination falloff", 0.0, 0.0, 1.0, 0.0, 1.0, true, kGrpFilm);
     gSuites.defineDouble(pSet, kPrintToe,     "Print Toe",     "Soft matte analog black floor instead of sterile digital zero", 0.0, 0.0, 1.0, 0.0, 1.0, true, kGrpFilm);
     gSuites.defineDouble(pSet, kFilmGrain,    "Grain",         "Multi-scale celluloid film grain with H&D tonal curve", 0.0, 0.0, 0.08, 0.0, 0.04, false, kGrpFilm);
-    gSuites.defineDouble(pSet, kGrainSize,    "Grain Size",    "0.8 = fine 65mm, 1.25 = 35mm cinema, 2.1 = 16mm", 1.25, 0.75, 2.5, 0.75, 2.3, false, kGrpFilm);
+    gSuites.defineDouble(pSet, kGrainSize,    "Grain Size",    "0 = Off, 0.8 = fine 65mm, 1.25 = 35mm cinema, 2.1 = 16mm", 1.25, 0.0, 2.5, 0.0, 2.3, false, kGrpFilm);
     gSuites.defineDouble(pSet, kGrainChroma,  "Grain Chroma",  "0 = B&W silver halide, 0.35 = 35mm color neg, 1.0 = vivid dye clouds", 0.35, 0.0, 1.0, 0.0, 1.0, false, kGrpFilm);
     gSuites.defineDouble(pSet, kGateWeave,    "Gate Weave",    "Subtle deterministic mechanical film gate micro-drift", 0.0, 0.0, 1.0, 0.0, 1.0, false, kGrpFilm);
     gSuites.defineDouble(pSet, kFilmFlicker,  "Flicker",       "Subtle organic low-frequency shutter/lamp exposure breathing", 0.0, 0.0, 1.0, 0.0, 1.0, false, kGrpFilm);
@@ -225,6 +247,16 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff) {
     gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Browse Models...");
     gSuites.setParent(p, kGrpAI);
 
+    gSuites.param->paramDefine(pSet, kOfxParamTypeString, kCustomFile, &p);
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Custom Model");
+    gSuites.prop->propSetString(p, kOfxParamPropDefault, 0, "");
+    gSuites.prop->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsFilePath);
+    gSuites.setParent(p, kGrpAI);
+
+    gSuites.param->paramDefine(pSet, kOfxParamTypePushButton, kBrowseFileBtn, &p);
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Browse Model...");
+    gSuites.setParent(p, kGrpAI);
+
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kBackend, &p);
     gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Acceleration");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Auto");
@@ -239,7 +271,8 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff) {
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Fast (364px)");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Balanced (504px)");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "High (644px)");
-    gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 1);
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "Ultra Fast (252px)");
+    gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
     gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kFrameStride, &p);
@@ -252,7 +285,7 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff) {
 
     gSuites.defineBool(pSet, kUseDiskCache, "Disk Cache", "Persist compressed depth maps to ~/.cache/kinema", 0, kGrpAI);
     gSuites.defineDouble(pSet, kEdgeSnap, "Edge Snap", "Fast guided filter snapping depth to crisp video edges", 0.65, 0.0, 1.0, 0.0, 1.0, false, kGrpAI);
-    gSuites.defineDouble(pSet, kTemporal, "Temporal", "Smooth frame-to-frame depth flicker", 0.35, 0.0, 1.0, 0.0, 1.0, false, kGrpAI);
+    gSuites.defineDouble(pSet, kTemporal, "Temporal", "Video-motion-gated anti-flicker stabilization", 0.65, 0.0, 1.0, 0.0, 1.0, false, kGrpAI);
     gSuites.defineBool(pSet, kFlipY, "Flip Y", "Enabled for bottom-up OpenFX hosts (Lightworks)", 1, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeString, kStatus, &p);
@@ -365,6 +398,19 @@ OfxStatus onInstanceChanged(OfxImageEffectHandle inst, OfxPropertySetHandle inAr
         }
         return kOfxStatOK;
     }
+    if (std::strcmp(name, kBrowseFileBtn) == 0) {
+        std::string cur = gSuites.getString(pSet, kCustomFile);
+        std::string start = !cur.empty() ? fs::path(cur).parent_path().string() : gSuites.getString(pSet, kModelsDir);
+        std::string chosen = KinemaCore::openLinuxPicker(false, start);
+        if (!chosen.empty()) {
+            gSuites.setString(pSet, kCustomFile, chosen);
+            std::string status;
+            KinemaCore::instance().verifyModel(readDepthReq(pSet, time), status);
+            gSuites.setString(pSet, kStatus, status);
+            gSuites.bumpInt(pSet, kRefreshRev);
+        }
+        return kOfxStatOK;
+    }
     return kOfxStatReplyDefault;
 }
 
@@ -410,8 +456,8 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
     }
 
     const bool flipY = (gSuites.getInt(pSet, kFlipY, time, 1) != 0);
-    cv::Mat rgb32f, luma32f, alpha32f;
-    ofxToFloatFrames(static_cast<const uint8_t*>(srcPtr), srcRB, pd, w, h, flipY, rgb32f, luma32f, alpha32f);
+    const int viewMode = std::clamp(gSuites.getInt(pSet, kViewMode, time, 0), 0, 3);
+    const int maskMode = std::clamp(gSuites.getInt(pSet, kMaskSource, time, 0), 0, 4);
 
     CinematicHazeParams hp;
     hp.exposureEV         = static_cast<float>(gSuites.getDouble(pSet, kExposureEV, time, 0.0));
@@ -442,26 +488,37 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
     hp.filmDust           = static_cast<float>(gSuites.getDouble(pSet, kFilmDust, time, 0.0));
     hp.masterMix          = static_cast<float>(gSuites.getDouble(pSet, kMasterMix, time, 1.0));
 
-    const int viewMode = std::clamp(gSuites.getInt(pSet, kViewMode, time, 0), 0, 3);
+    // INSTANT ZERO-COPY PASS-THROUGH: if all visual effects are 0 or Mix == 0, bypass float conversion & AI completely!
+    if ((viewMode == 0 || viewMode == 3) && isCinematicHazeNoOp(hp)) {
+        copyOfxPassThrough(static_cast<const uint8_t*>(srcPtr), srcRB, static_cast<uint8_t*>(dstPtr), dstRB, pd, w, h);
+        gSuites.effect->clipReleaseImage(srcImg);
+        gSuites.effect->clipReleaseImage(dstImg);
+        return kOfxStatOK;
+    }
+
+    cv::Mat rgb32f, luma32f, alpha32f;
+    ofxToFloatFrames(static_cast<const uint8_t*>(srcPtr), srcRB, pd, w, h, flipY, rgb32f, luma32f, alpha32f);
+
     InferenceRequest req = readDepthReq(pSet, time);
     hp.frameSeed = req.frameIndex;
 
     const uint64_t frameHash = KinemaCore::computeFrameHash(luma32f);
     auto* instData = getInstData(inst);
 
-    // Zero-AI Fast Path: if depth-dependent Atmosphere & 3D Pop are all 0 (and not viewing Depth),
-    // skip AI depth inference completely so Exposure + WB + Bloom + Halation + Analog Film run at pure real-time!
-    const bool needsDepth = (viewMode == 1) ||
-                            (hp.hazeDensity > 0.001f) ||
-                            (std::fabs(hp.bgExposureEV) > 0.001f) ||
-                            (hp.contrastSoften > 0.001f) ||
-                            (hp.mediumFormatPop > 0.001f);
+    // Zero-AI Fast Path: if Mask/Depth == Off (4) OR all depth-dependent Atmosphere & 3D Pop sliders are 0,
+    // skip AI inference completely so Exposure + WB + Bloom + Halation + Analog Film run at pure real-time!
+    const bool needsDepth = (maskMode != 4) &&
+                            ((viewMode == 1) ||
+                             (hp.hazeDensity > 0.001f) ||
+                             (std::fabs(hp.bgExposureEV) > 0.001f) ||
+                             (hp.contrastSoften > 0.001f) ||
+                             (hp.mediumFormatPop > 0.001f));
 
     cv::Mat effDepth;
     if (needsDepth) {
-        const float tempS = static_cast<float>(gSuites.getDouble(pSet, kTemporal, time, 0.35));
+        const float tempS = static_cast<float>(gSuites.getDouble(pSet, kTemporal, time, 0.65));
         const float snap  = static_cast<float>(gSuites.getDouble(pSet, kEdgeSnap, time, 0.65));
-        const int protectPpl = (gSuites.getInt(pSet, kProtectPeople, time, 0) != 0) ? 1 : 0;
+        const int protectPpl = (maskMode <= 1 && gSuites.getInt(pSet, kProtectPeople, time, 0) != 0) ? 1 : 0;
         const int tempQ = static_cast<int>(std::lround(tempS * 100.0f));
         const int snapQ = static_cast<int>(std::lround(snap * 100.0f));
         const std::string resolved = KinemaCore::resolveModelPath(req.kind, req.modelsDir, req.customModelFile);
@@ -477,7 +534,8 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
                 instData->depthSig == sig &&
                 instData->depthTempQ == tempQ &&
                 instData->depthSnapQ == snapQ &&
-                instData->depthProtectPpl == protectPpl) {
+                instData->depthProtectPpl == protectPpl &&
+                instData->depthMaskMode == maskMode) {
                 effDepth = instData->cachedEffDepth;
                 hitDepth = true;
             }
@@ -489,13 +547,19 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
                 // Fall back cleanly to non-depth optics (Exposure/WB/Bloom/Halation/Film) if AI unavailable
                 effDepth.release();
             } else {
-                cv::Mat stable = KinemaCore::instance().temporalBlendCached(req, sig, req.frameIndex, inf.matte32f, tempS);
+                cv::Mat stable = KinemaCore::instance().temporalBlendCached(req, sig, req.frameIndex, inf.matte32f, tempS, luma32f);
+                if (maskMode == 0) {
+                    // Cinema Planes: calm subject-focused depth with smooth background & steady floor!
+                    stable = simplifyDepthCinemaPlanes(stable);
+                } else if (maskMode == 2 || maskMode == 3) {
+                    // AI People / Subject cutout: subject = 0.0 (clear foreground), background = 1.0 (haze/atmo)
+                    stable = 1.0f - stable;
+                }
                 effDepth = refineMatteWithGuide(stable, luma32f, snap);
 
                 if (protectPpl) {
                     InferenceRequest pReq = req;
-                    pReq.kind = ModelKind::Panoptic;
-                    pReq.panopticTarget = PanopticTarget::People;
+                    pReq.kind = ModelKind::VideoHuman;
                     InferenceOutput pInf = KinemaCore::instance().getOrInfer(rgb32f, luma32f, pReq);
                     if (pInf.ok && !pInf.matte32f.empty()) {
                         cv::Mat ppl = refineMatteWithGuide(pInf.matte32f, luma32f, snap);
@@ -513,6 +577,7 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
                     instData->depthTempQ      = tempQ;
                     instData->depthSnapQ      = snapQ;
                     instData->depthProtectPpl = protectPpl;
+                    instData->depthMaskMode   = maskMode;
                     instData->cachedEffDepth  = effDepth;
                 }
             }

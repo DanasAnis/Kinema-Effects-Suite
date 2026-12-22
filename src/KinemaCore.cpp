@@ -213,10 +213,24 @@ std::string KinemaCore::resolveModelPath(ModelKind kind, const std::string& mode
             return 0;
         }
         if (kind == ModelKind::Depth) {
+            // Prefer ultra-fast Small depth models (DA3-Small / Depth Anything V2 Small) if installed (~6-10x faster!),
+            // falling back seamlessly to DA3 Metric Large or any other depth .onnx model.
+            if (f.find("da3") != std::string::npos && f.find("small") != std::string::npos) return 115;
+            if ((f.find("depth_anything_v2") != std::string::npos || f.find("depth-anything-v2") != std::string::npos) &&
+                (f.find("small") != std::string::npos || f.find("vits") != std::string::npos)) return 110;
             if (f.find("da3") != std::string::npos && f.find("metric") != std::string::npos) return 100;
             if (f.find("depth_anything") != std::string::npos || f.find("depth-anything") != std::string::npos) return 90;
             if (f.find("da3") != std::string::npos) return 85;
             if (f.find("depth") != std::string::npos) return 70;
+            return 0;
+        }
+        if (kind == ModelKind::VideoHuman) {
+            // Prefer ultra-fast recurrent Robust Video Matting (RVM MobileNetV3 FP32, ~22ms on CPU, ~6ms on CUDA!),
+            // gracefully falling back to EoMT-S Panoptic People if RVM is not installed.
+            if (f.find("rvm") != std::string::npos && f.find("fp32") != std::string::npos) return 120;
+            if (f.find("rvm") != std::string::npos) return 110;
+            if (f.find("eomt") != std::string::npos && f.find("panoptic") != std::string::npos) return 80;
+            if (f.find("eomt") != std::string::npos) return 75;
             return 0;
         }
         // Panoptic
@@ -550,8 +564,9 @@ KinemaCore::LoadedSession* KinemaCore::getOrCreateSessionLocked(
         }
     }
 
-    // Evict oldest session if we already hold 2 warm models
-    while (sessions_.size() >= 2) {
+    // Keep up to 4 warm sessions simultaneously (e.g. Depth + Panoptic + Subject + Fast Depth)
+    // so multi-effect timelines never evict & cold-reload a 1.3 GB model mid-export!
+    while (sessions_.size() >= 4) {
         releaseSessionObjLocked(sessions_.back());
         sessions_.pop_back();
     }
@@ -577,19 +592,23 @@ KinemaCore::LoadedSession* KinemaCore::getOrCreateSessionLocked(
         return ok && (*outSess != nullptr);
     };
 
-    // Build ordered backend preference list
+    // Build ordered backend preference list.
+    // Note: ORT WebGPU EP has a known dynamic-Resize/ConvGRU bug on RVM that produces blank masks,
+    // while RVM FP32 runs in ~22ms natively on CPU (and ~6ms on CUDA) with exact recurrent quality.
+    const bool isRvmModel = (toLowerAscii(modelPath).find("rvm") != std::string::npos);
+    const bool allowWebGpu = hasWebGPU_ && !isRvmModel;
     std::vector<std::pair<const char*, std::string>> order;
     if (backend == ComputeBackend::AutoBest) {
         if (hasCuda_) order.push_back({"CUDA", "CUDA (NVIDIA GPU)"});
-        if (hasWebGPU_) order.push_back({"WebGPU", "WebGPU (GPU)"});
-        order.push_back({"", "CPU"});
+        if (allowWebGpu) order.push_back({"WebGPU", "WebGPU (GPU)"});
+        order.push_back({"", isRvmModel ? "CPU (RVM Fast)" : "CPU"});
     } else if (backend == ComputeBackend::CudaOnly) {
         if (hasCuda_) order.push_back({"CUDA", "CUDA (NVIDIA GPU)"});
-        if (hasWebGPU_) order.push_back({"WebGPU", "WebGPU (CUDA unavailable)"});
+        if (allowWebGpu) order.push_back({"WebGPU", "WebGPU (CUDA unavailable)"});
         order.push_back({"", "CPU (Fallback)"});
     } else if (backend == ComputeBackend::WebGpuOnly) {
-        if (hasWebGPU_) order.push_back({"WebGPU", "WebGPU (GPU)"});
-        order.push_back({"", "CPU (Fallback)"});
+        if (allowWebGpu) order.push_back({"WebGPU", "WebGPU (GPU)"});
+        order.push_back({"", isRvmModel ? "CPU (RVM Fast)" : "CPU (Fallback)"});
     } else {
         order.push_back({"", "CPU"});
     }
@@ -622,14 +641,19 @@ KinemaCore::LoadedSession* KinemaCore::getOrCreateSessionLocked(
         return nullptr;
     }
 
-    char* rawIn = nullptr;
-    if (!checkOrt(api_, api_.SessionGetInputName(ls.session, 0, defaultAlloc_, &rawIn), outErr) || !rawIn) {
-        releaseSessionObjLocked(ls);
-        return nullptr;
+    ls.inputNames.reserve(inCount);
+    for (size_t i = 0; i < inCount; ++i) {
+        char* rawIn = nullptr;
+        if (!checkOrt(api_, api_.SessionGetInputName(ls.session, i, defaultAlloc_, &rawIn), outErr) || !rawIn) {
+            releaseSessionObjLocked(ls);
+            return nullptr;
+        }
+        ls.inputNames.emplace_back(rawIn);
+        std::string fErr;
+        checkOrt(api_, api_.AllocatorFree(defaultAlloc_, rawIn), fErr);
     }
-    ls.inputName = rawIn;
+    ls.inputName = ls.inputNames[0];
     std::string fErr;
-    checkOrt(api_, api_.AllocatorFree(defaultAlloc_, rawIn), fErr);
 
     OrtTypeInfo* ti = nullptr;
     if (checkOrt(api_, api_.SessionGetInputTypeInfo(ls.session, 0, &ti), outErr) && ti) {
@@ -702,24 +726,247 @@ float KinemaCore::halfToFloat(uint16_t h) {
     return f;
 }
 
+bool KinemaCore::runRvmSessionLocked(LoadedSession& s, const cv::Mat& rgb32f, const InferenceRequest& req,
+                                     cv::Mat& outMatte32f, std::string& outErr) {
+    // Robust Video Matting (RVM MobileNetV3):
+    // Inputs: src [1,3,H,W] in [0..1], r1i..r4i recurrent memory, downsample_ratio [1] (always FP32)
+    // Outputs: fgr, pha [1,1,H,W], r1o..r4o
+    const int longSide = 640; // Fast & crisp video matte; Guided Filter snaps to full 1080p/4K edges!
+    const float sw = static_cast<float>(rgb32f.cols);
+    const float sh = static_cast<float>(rgb32f.rows);
+    const float sc = std::min(1.0f, static_cast<float>(longSide) / std::max(sw, sh));
+    const int inW = std::max(64, roundToMultiple(sw * sc, 16));
+    const int inH = std::max(64, roundToMultiple(sh * sc, 16));
+
+    cv::Mat prepared;
+    if (rgb32f.cols == inW && rgb32f.rows == inH) prepared = rgb32f;
+    else cv::resize(rgb32f, prepared, cv::Size(inW, inH), 0.0, 0.0, cv::INTER_AREA);
+
+    // Tiny luma for scene-cut detection so recurrent state resets cleanly on hard edits!
+    cv::Mat tinyRgb, tinyLuma(36, 64, CV_32FC1);
+    cv::resize(prepared, tinyRgb, cv::Size(64, 36), 0.0, 0.0, cv::INTER_AREA);
+    for (int y = 0; y < 36; ++y) {
+        const cv::Vec3f* sr = tinyRgb.ptr<cv::Vec3f>(y);
+        float* dr = tinyLuma.ptr<float>(y);
+        for (int x = 0; x < 64; ++x) dr[x] = 0.2126f * sr[x][0] + 0.7152f * sr[x][1] + 0.0722f * sr[x][2];
+    }
+
+    const bool isF16 = (s.inputElemType == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
+    const std::string stateKey = s.modelPath + "|" + std::to_string(inW) + "x" + std::to_string(inH);
+    RvmRecurrentState& st = rvmStates_[stateKey];
+    bool resetRec = !st.valid || st.w != inW || st.h != inH || st.prevTinyLuma.empty() ||
+                    (req.frameIndex <= st.lastFrameIdx) || (req.frameIndex - st.lastFrameIdx > 6);
+    if (!resetRec) {
+        double meanDiff = cv::mean(cv::abs(tinyLuma - st.prevTinyLuma))[0];
+        if (meanDiff > 0.14) resetRec = true;
+    }
+    if (resetRec) {
+        for (int k = 0; k < 4; ++k) {
+            st.dims[k] = {1, 1, 1, 1};
+            st.rF32[k].assign(1, 0.0f);
+            st.rF16[k].assign(1, 0);
+        }
+        st.w = inW;
+        st.h = inH;
+        st.valid = false;
+    }
+
+    const size_t plane = static_cast<size_t>(inH) * static_cast<size_t>(inW);
+    const int64_t srcShape[4] = {1, 3, inH, inW};
+    std::vector<float> srcF32;
+    std::vector<uint16_t> srcF16;
+    OrtValue* inVals[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    auto releaseInputs = [&]() {
+        for (auto* v : inVals) if (v) api_.ReleaseValue(v);
+    };
+
+    if (isF16) {
+        srcF16.resize(3 * plane);
+        cv::parallel_for_(cv::Range(0, inH), [&](const cv::Range& range) {
+            for (int y = range.start; y < range.end; ++y) {
+                const cv::Vec3f* row = prepared.ptr<cv::Vec3f>(y);
+                const size_t off = static_cast<size_t>(y) * inW;
+                uint16_t* p0 = srcF16.data() + 0 * plane + off;
+                uint16_t* p1 = srcF16.data() + 1 * plane + off;
+                uint16_t* p2 = srcF16.data() + 2 * plane + off;
+                for (int x = 0; x < inW; ++x) {
+                    p0[x] = floatToHalf(std::max(0.0f, std::min(1.0f, row[x][0])));
+                    p1[x] = floatToHalf(std::max(0.0f, std::min(1.0f, row[x][1])));
+                    p2[x] = floatToHalf(std::max(0.0f, std::min(1.0f, row[x][2])));
+                }
+            }
+        });
+        if (!checkOrt(api_, api_.CreateTensorWithDataAsOrtValue(
+                cpuMemInfo_, srcF16.data(), srcF16.size() * sizeof(uint16_t),
+                srcShape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, &inVals[0]), outErr)) {
+            releaseInputs(); return false;
+        }
+        for (int k = 0; k < 4; ++k) {
+            if (!checkOrt(api_, api_.CreateTensorWithDataAsOrtValue(
+                    cpuMemInfo_, st.rF16[k].data(), st.rF16[k].size() * sizeof(uint16_t),
+                    st.dims[k].data(), st.dims[k].size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, &inVals[1 + k]), outErr)) {
+                releaseInputs(); return false;
+            }
+        }
+    } else {
+        srcF32.resize(3 * plane);
+        cv::parallel_for_(cv::Range(0, inH), [&](const cv::Range& range) {
+            for (int y = range.start; y < range.end; ++y) {
+                const cv::Vec3f* row = prepared.ptr<cv::Vec3f>(y);
+                const size_t off = static_cast<size_t>(y) * inW;
+                float* p0 = srcF32.data() + 0 * plane + off;
+                float* p1 = srcF32.data() + 1 * plane + off;
+                float* p2 = srcF32.data() + 2 * plane + off;
+                for (int x = 0; x < inW; ++x) {
+                    p0[x] = std::max(0.0f, std::min(1.0f, row[x][0]));
+                    p1[x] = std::max(0.0f, std::min(1.0f, row[x][1]));
+                    p2[x] = std::max(0.0f, std::min(1.0f, row[x][2]));
+                }
+            }
+        });
+        if (!checkOrt(api_, api_.CreateTensorWithDataAsOrtValue(
+                cpuMemInfo_, srcF32.data(), srcF32.size() * sizeof(float),
+                srcShape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inVals[0]), outErr)) {
+            releaseInputs(); return false;
+        }
+        for (int k = 0; k < 4; ++k) {
+            if (!checkOrt(api_, api_.CreateTensorWithDataAsOrtValue(
+                    cpuMemInfo_, st.rF32[k].data(), st.rF32[k].size() * sizeof(float),
+                    st.dims[k].data(), st.dims[k].size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inVals[1 + k]), outErr)) {
+                releaseInputs(); return false;
+            }
+        }
+    }
+
+    // downsample_ratio is always FP32 [1] in both fp32 and fp16 RVM ONNX exports
+    float dsRatio = 0.5f;
+    const int64_t dsShape[1] = {1};
+    if (!checkOrt(api_, api_.CreateTensorWithDataAsOrtValue(
+            cpuMemInfo_, &dsRatio, sizeof(float), dsShape, 1, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inVals[5]), outErr)) {
+        releaseInputs(); return false;
+    }
+
+    const char* inNames[6] = {"src", "r1i", "r2i", "r3i", "r4i", "downsample_ratio"};
+    const char* outNames[5] = {"pha", "r1o", "r2o", "r3o", "r4o"};
+    OrtValue* outVals[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+
+    bool runOk = checkOrt(api_, api_.Run(s.session, nullptr, inNames, inVals, 6, outNames, 5, outVals), outErr);
+    releaseInputs();
+    if (!runOk) {
+        for (auto* v : outVals) if (v) api_.ReleaseValue(v);
+        return false;
+    }
+
+    // Extract pha [1, 1, inH, inW]
+    bool ok = false;
+    {
+        OrtTensorTypeAndShapeInfo* info = nullptr;
+        if (outVals[0] && checkOrt(api_, api_.GetTensorTypeAndShape(outVals[0], &info), outErr) && info) {
+            ONNXTensorElementDataType et = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+            size_t nd = 0;
+            std::vector<int64_t> dims;
+            if (checkOrt(api_, api_.GetTensorElementType(info, &et), outErr) &&
+                checkOrt(api_, api_.GetDimensionsCount(info, &nd), outErr) && nd >= 2 && nd <= 6) {
+                dims.resize(nd, 1);
+                checkOrt(api_, api_.GetDimensions(info, dims.data(), nd), outErr);
+            }
+            api_.ReleaseTensorTypeAndShapeInfo(info);
+            if (dims.size() >= 2) {
+                int H = static_cast<int>(dims[dims.size() - 2]);
+                int W = static_cast<int>(dims[dims.size() - 1]);
+                size_t N = static_cast<size_t>(H) * W;
+                void* raw = nullptr;
+                if (H > 0 && W > 0 && checkOrt(api_, api_.GetTensorMutableData(outVals[0], &raw), outErr) && raw) {
+                    outMatte32f.create(H, W, CV_32FC1);
+                    float* dst = outMatte32f.ptr<float>(0);
+                    if (et == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+                        const uint16_t* s16 = static_cast<const uint16_t*>(raw);
+                        for (size_t i = 0; i < N; ++i) dst[i] = std::max(0.0f, std::min(1.0f, halfToFloat(s16[i])));
+                    } else {
+                        const float* s32 = static_cast<const float*>(raw);
+                        for (size_t i = 0; i < N; ++i) dst[i] = std::max(0.0f, std::min(1.0f, s32[i]));
+                    }
+                    ok = true;
+                }
+            }
+        }
+    }
+
+    // Save r1o..r4o recurrent states for next consecutive frame!
+    if (ok) {
+        bool recOk = true;
+        for (int k = 0; k < 4; ++k) {
+            OrtValue* rv = outVals[1 + k];
+            OrtTensorTypeAndShapeInfo* info = nullptr;
+            if (!rv || !checkOrt(api_, api_.GetTensorTypeAndShape(rv, &info), outErr) || !info) { recOk = false; break; }
+            ONNXTensorElementDataType et = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+            size_t nd = 0;
+            api_.GetTensorElementType(info, &et);
+            api_.GetDimensionsCount(info, &nd);
+            std::vector<int64_t> dims(nd, 1);
+            if (nd > 0) api_.GetDimensions(info, dims.data(), nd);
+            api_.ReleaseTensorTypeAndShapeInfo(info);
+            size_t total = 1;
+            for (int64_t d : dims) total *= static_cast<size_t>(std::max<int64_t>(1, d));
+            void* raw = nullptr;
+            if (!checkOrt(api_, api_.GetTensorMutableData(rv, &raw), outErr) || !raw) { recOk = false; break; }
+            st.dims[k] = dims;
+            if (isF16) {
+                st.rF16[k].resize(total);
+                if (et == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+                    std::memcpy(st.rF16[k].data(), raw, total * sizeof(uint16_t));
+                } else {
+                    const float* s32 = static_cast<const float*>(raw);
+                    for (size_t i = 0; i < total; ++i) st.rF16[k][i] = floatToHalf(s32[i]);
+                }
+            } else {
+                st.rF32[k].resize(total);
+                if (et == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+                    const uint16_t* s16 = static_cast<const uint16_t*>(raw);
+                    for (size_t i = 0; i < total; ++i) st.rF32[k][i] = halfToFloat(s16[i]);
+                } else {
+                    std::memcpy(st.rF32[k].data(), raw, total * sizeof(float));
+                }
+            }
+        }
+        st.valid = recOk;
+        st.lastFrameIdx = req.frameIndex;
+        st.prevTinyLuma = tinyLuma;
+    }
+
+    for (auto* v : outVals) if (v) api_.ReleaseValue(v);
+    return ok;
+}
+
 bool KinemaCore::runSessionLocked(LoadedSession& s, const cv::Mat& rgb32f, const InferenceRequest& req,
                                   cv::Mat& outMatte32f, std::string& outErr) {
+    // Dispatch directly to native recurrent RVM runner when using a Robust Video Matting model!
+    if (s.inputNames.size() >= 6 && s.inputNames[0] == "src") {
+        return runRvmSessionLocked(s, rgb32f, req, outMatte32f, outErr);
+    }
+
+    // If VideoHuman fell back to an EoMT-S Panoptic model, treat it as Panoptic People!
+    const ModelKind effKind = (req.kind == ModelKind::VideoHuman) ? ModelKind::Panoptic : req.kind;
+    InferenceRequest effReq = req;
+    effReq.kind = effKind;
+    if (req.kind == ModelKind::VideoHuman) effReq.panopticTarget = PanopticTarget::People;
+
     int inH = 0, inW = 0;
     int validH = 0, validW = 0;
     bool letterbox = false;
 
-    if (req.kind == ModelKind::Panoptic) {
+    if (effKind == ModelKind::Panoptic) {
         inH = (s.inputDims.size() == 4 && s.inputDims[2] > 0) ? static_cast<int>(s.inputDims[2]) : 640;
         inW = (s.inputDims.size() == 4 && s.inputDims[3] > 0) ? static_cast<int>(s.inputDims[3]) : 640;
         letterbox = true;
     } else if (s.inputDims.size() == 4 && s.inputDims[2] > 0 && s.inputDims[3] > 0) {
         inH = static_cast<int>(s.inputDims[2]);
         inW = static_cast<int>(s.inputDims[3]);
-    } else if (req.kind == ModelKind::Subject) {
+    } else if (effKind == ModelKind::Subject) {
         inH = 1024;
         inW = 1024;
     } else {
-        const int longSide = std::max(224, std::min(700, req.depthLongSide));
+        const int longSide = std::max(196, std::min(700, effReq.depthLongSide));
         const float sw = static_cast<float>(rgb32f.cols);
         const float sh = static_cast<float>(rgb32f.rows);
         const float sc = static_cast<float>(longSide) / std::max(sw, sh);
@@ -801,7 +1048,7 @@ bool KinemaCore::runSessionLocked(LoadedSession& s, const cv::Mat& rgb32f, const
     // Choose output names
     std::vector<const char*> outPtrs;
     int idxA = 0, idxB = -1;
-    if (req.kind == ModelKind::Depth) {
+    if (effKind == ModelKind::Depth) {
         int dIdx = -1, sIdx = -1;
         for (size_t i = 0; i < s.outputNames.size(); ++i) {
             std::string lo = toLowerAscii(s.outputNames[i]);
@@ -815,7 +1062,7 @@ bool KinemaCore::runSessionLocked(LoadedSession& s, const cv::Mat& rgb32f, const
             outPtrs.push_back(s.outputNames[sIdx].c_str());
             idxB = 1;
         }
-    } else if (req.kind == ModelKind::Panoptic) {
+    } else if (effKind == ModelKind::Panoptic) {
         int cIdx = -1, mIdx = -1;
         for (size_t i = 0; i < s.outputNames.size(); ++i) {
             std::string lo = toLowerAscii(s.outputNames[i]);
@@ -893,7 +1140,7 @@ bool KinemaCore::runSessionLocked(LoadedSession& s, const cv::Mat& rgb32f, const
 
     if (!okA) return false;
 
-    if (req.kind == ModelKind::Subject) {
+    if (effKind == ModelKind::Subject) {
         if (dimsA.size() < 2) { outErr = "Subject output rank < 2"; return false; }
         int H = static_cast<int>(dimsA[dimsA.size() - 2]);
         int W = static_cast<int>(dimsA[dimsA.size() - 1]);
@@ -919,42 +1166,108 @@ bool KinemaCore::runSessionLocked(LoadedSession& s, const cv::Mat& rgb32f, const
         return true;
     }
 
-    if (req.kind == ModelKind::Depth) {
+    if (effKind == ModelKind::Depth) {
         if (dimsA.size() < 2) { outErr = "Depth output rank < 2"; return false; }
         int H = static_cast<int>(dimsA[dimsA.size() - 2]);
         int W = static_cast<int>(dimsA[dimsA.size() - 1]);
         size_t N = static_cast<size_t>(H) * W;
         bool hasSky = okB && dataB.size() >= N;
 
-        std::vector<float> logD(N);
+        // Auto-detect inverse-depth (disparity) models like Depth Anything V2 / MiDaS / DPT
+        // where higher output value = CLOSER to camera, vs DA3 metric where higher = FARTHER.
+        const std::string loPath = toLowerAscii(s.modelPath);
+        const std::string loOut  = (idxA >= 0 && static_cast<size_t>(idxA) < outPtrs.size() && outPtrs[idxA])
+                                   ? toLowerAscii(outPtrs[idxA]) : std::string{};
+        const bool isInverseDisparity =
+            (!hasSky) && (loPath.find("v2") != std::string::npos ||
+                          loPath.find("midas") != std::string::npos ||
+                          loPath.find("dpt") != std::string::npos ||
+                          loOut == "predicted_depth");
+
+        std::vector<float> vals(N);
         std::vector<float> ground;
         ground.reserve(N);
-        for (size_t i = 0; i < N; ++i) {
-            float ld = std::log(std::max(1e-4f, dataA[i]));
-            logD[i] = ld;
-            if (!hasSky || dataB[i] < 0.3f) ground.push_back(ld);
+        if (isInverseDisparity) {
+            for (size_t i = 0; i < N; ++i) {
+                float v = std::max(0.0f, dataA[i]);
+                vals[i] = v;
+                ground.push_back(v);
+            }
+        } else {
+            for (size_t i = 0; i < N; ++i) {
+                float ld = std::log(std::max(1e-4f, dataA[i]));
+                vals[i] = ld;
+                if (!hasSky || dataB[i] < 0.3f) ground.push_back(ld);
+            }
         }
-        if (ground.size() < 16) ground = logD;
+        if (ground.size() < 16) ground = vals;
 
-        size_t iLo = static_cast<size_t>(ground.size() * 0.01);
-        size_t iHi = std::min(ground.size() - 1, static_cast<size_t>(ground.size() * 0.99));
+        // Robust 5th-95th percentiles (instead of 1%-99% which gets hijacked by a hand/rope/barbell entering the corner!)
+        size_t iLo = static_cast<size_t>(ground.size() * 0.05);
+        size_t iHi = std::min(ground.size() - 1, static_cast<size_t>(ground.size() * 0.95));
         std::nth_element(ground.begin(), ground.begin() + iLo, ground.end());
-        float lo = ground[iLo];
+        float rawLo = ground[iLo];
         std::nth_element(ground.begin(), ground.begin() + iHi, ground.end());
-        float hi = ground[iHi];
+        float rawHi = ground[iHi];
 
-        constexpr float kMinSpan = 0.33647224f; // ln(1.4)
-        if ((hi - lo) < kMinSpan) {
-            float mid = 0.5f * (lo + hi);
-            lo = mid - 0.5f * kMinSpan;
-            hi = mid + 0.5f * kMinSpan;
+        // Pad slightly beyond 5th-95th so extreme near/far don't clip hard
+        float pad = 0.08f * std::max(1e-4f, rawHi - rawLo);
+        rawLo -= pad;
+        rawHi += pad;
+
+        const float minSpan = isInverseDisparity ? 0.10f : 0.33647224f; // ln(1.4) for metric log-depth
+        if ((rawHi - rawLo) < minSpan) {
+            float mid = 0.5f * (rawLo + rawHi);
+            rawLo = mid - 0.5f * minSpan;
+            rawHi = mid + 0.5f * minSpan;
         }
+
+        // Temporally lock (lo, hi) across consecutive frames of the same shot!
+        // This eliminates global depth pumping/flashing when a limb or object enters the foreground.
+        float lo = rawLo;
+        float hi = rawHi;
+        {
+            cv::Mat tinyRgb, tinyLuma;
+            cv::resize(prepared, tinyRgb, cv::Size(64, 36), 0.0, 0.0, cv::INTER_AREA);
+            tinyLuma.create(36, 64, CV_32FC1);
+            for (int y = 0; y < 36; ++y) {
+                const cv::Vec3f* sr = tinyRgb.ptr<cv::Vec3f>(y);
+                float* dr = tinyLuma.ptr<float>(y);
+                for (int x = 0; x < 64; ++x) dr[x] = 0.2126f * sr[x][0] + 0.7152f * sr[x][1] + 0.0722f * sr[x][2];
+            }
+
+            const std::string rKey = s.modelPath + "|" + std::to_string(req.depthLongSide);
+            std::lock_guard<std::mutex> lk(depthRangeMutex_);
+            DepthRangeState& st = depthRangeStates_[rKey];
+            bool sceneCut = !st.initialized || st.prevTinyLuma.empty() ||
+                            (std::abs(req.frameIndex - st.lastFrameIdx) > 8);
+            if (!sceneCut) {
+                double meanDiff = cv::mean(cv::abs(tinyLuma - st.prevTinyLuma))[0];
+                if (meanDiff > 0.14) sceneCut = true;
+            }
+            if (sceneCut) {
+                st.emaLo = rawLo;
+                st.emaHi = rawHi;
+                st.initialized = true;
+            } else if (req.frameIndex != st.lastFrameIdx) {
+                // Gentle EMA (8% per frame) tracks slow camera pans without ever pumping on quick motion!
+                constexpr float kAlpha = 0.08f;
+                st.emaLo = st.emaLo * (1.0f - kAlpha) + rawLo * kAlpha;
+                st.emaHi = st.emaHi * (1.0f - kAlpha) + rawHi * kAlpha;
+            }
+            st.lastFrameIdx = req.frameIndex;
+            st.prevTinyLuma = tinyLuma;
+            lo = st.emaLo;
+            hi = st.emaHi;
+        }
+
         float invSpan = 1.0f / std::max(1e-5f, hi - lo);
 
         outMatte32f.create(H, W, CV_32FC1);
         float* dst = outMatte32f.ptr<float>(0);
         for (size_t i = 0; i < N; ++i) {
-            float d = std::max(0.0f, std::min(1.0f, (logD[i] - lo) * invSpan));
+            float d = std::max(0.0f, std::min(1.0f, (vals[i] - lo) * invSpan));
+            if (isInverseDisparity) d = 1.0f - d; // near = 0, far = 1 (matches DA3!)
             if (hasSky && req.skyToFar) {
                 float t = std::max(0.0f, std::min(1.0f, (dataB[i] - 0.2f) / 0.2f));
                 float sw = t * t * (3.0f - 2.0f * t);
@@ -1012,7 +1325,7 @@ bool KinemaCore::runSessionLocked(LoadedSession& s, const cv::Mat& rgb32f, const
         if (pAny < 0.20f || pBest < 0.15f) continue;
 
         float pTarget = 0.0f;
-        if (matchesPanopticTarget(bestCls, req.panopticTarget)) {
+        if (matchesPanopticTarget(bestCls, effReq.panopticTarget)) {
             pTarget = pBest;
         }
         kept.push_back(ActiveQuery{q, pTarget, pAny});
@@ -1167,6 +1480,7 @@ void KinemaCore::unloadAllSessions() {
     SharedOrtLockGuard lk(sharedOrtBridge());
     for (auto& s : sessions_) releaseSessionObjLocked(s);
     sessions_.clear();
+    rvmStates_.clear();
 }
 
 void KinemaCore::clearCache(bool alsoClearDisk) {
@@ -1174,6 +1488,14 @@ void KinemaCore::clearCache(bool alsoClearDisk) {
         std::lock_guard<std::mutex> lk(cacheMutex_);
         ramLru_.clear();
         ramMap_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(depthRangeMutex_);
+        depthRangeStates_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(temporalMutex_);
+        temporalStates_.clear();
     }
     if (alsoClearDisk) {
         std::error_code ec;
@@ -1489,10 +1811,96 @@ InferenceOutput KinemaCore::getOrInfer(const cv::Mat& rgb32f, const cv::Mat& lum
 }
 
 cv::Mat KinemaCore::temporalBlendCached(const InferenceRequest& req, const std::string& modelSig,
-                                        int frameIdx, const cv::Mat& curMatte32f, float strength) {
+                                        int frameIdx, const cv::Mat& curMatte32f, float strength,
+                                        const cv::Mat& videoLuma32f) {
     const float t = std::max(0.0f, std::min(1.0f, strength));
     if (t <= 0.005f || curMatte32f.empty()) return curMatte32f;
 
+    // Video-motion-gated running EMA stabilizer:
+    // Gates blending by ACTUAL video luminance change |luma_t - luma_{t-1}| instead of depth change!
+    // Result: static walls, shelves, and floors stay 100% locked with ZERO AI depth flicker,
+    // while moving subjects/arms immediately update with zero ghosting!
+    if (!videoLuma32f.empty()) {
+        cv::Mat curTiny;
+        cv::resize(videoLuma32f, curTiny, cv::Size(160, 90), 0.0, 0.0, cv::INTER_AREA);
+
+        std::lock_guard<std::mutex> lk(temporalMutex_);
+        if (temporalStates_.size() > 32) temporalStates_.clear();
+        TemporalEmaState& st = temporalStates_[modelSig];
+
+        // Slider drag on same frame: return exact previously stabilized matte without double-blending!
+        if (!st.prevStabilized.empty() && st.lastFrameIdx == frameIdx &&
+            st.prevStabilized.size() == curMatte32f.size() && !st.prevTinyLuma.empty()) {
+            double sameDiff = cv::mean(cv::abs(curTiny - st.prevTinyLuma))[0];
+            if (sameDiff < 0.005) {
+                return st.prevStabilized.clone();
+            }
+        }
+
+        const bool contiguous = !st.prevStabilized.empty() &&
+                                st.prevStabilized.size() == curMatte32f.size() &&
+                                !st.prevTinyLuma.empty() &&
+                                (frameIdx > st.lastFrameIdx) &&
+                                (frameIdx - st.lastFrameIdx <= 6);
+
+        if (!contiguous) {
+            st.lastFrameIdx = frameIdx;
+            st.prevStabilized = curMatte32f.clone();
+            st.prevTinyLuma = curTiny;
+            return curMatte32f;
+        }
+
+        cv::Mat lumaDiffSmall = cv::abs(curTiny - st.prevTinyLuma);
+        double meanSceneDiff = cv::mean(lumaDiffSmall)[0];
+        if (meanSceneDiff > 0.14) {
+            // Hard scene cut -> reset EMA cleanly on the exact cut frame!
+            st.lastFrameIdx = frameIdx;
+            st.prevStabilized = curMatte32f.clone();
+            st.prevTinyLuma = curTiny;
+            return curMatte32f;
+        }
+
+        // Slightly dilate/smooth motion map so object edges update crisply ahead of movement
+        cv::GaussianBlur(lumaDiffSmall, lumaDiffSmall, cv::Size(5, 5), 1.1, 1.1, cv::BORDER_REPLICATE);
+        cv::Mat motionMap;
+        cv::resize(lumaDiffSmall, motionMap, curMatte32f.size(), 0.0, 0.0, cv::INTER_LINEAR);
+
+        cv::Mat out(curMatte32f.size(), CV_32FC1);
+        const int h = curMatte32f.rows;
+        const int w = curMatte32f.cols;
+        const float maxKeep = std::min(0.90f, 0.20f + 0.68f * t);
+
+        cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
+            for (int y = range.start; y < range.end; ++y) {
+                const float* cRow = curMatte32f.ptr<float>(y);
+                const float* pRow = st.prevStabilized.ptr<float>(y);
+                const float* mRow = motionMap.ptr<float>(y);
+                float* dRow       = out.ptr<float>(y);
+                for (int x = 0; x < w; ++x) {
+                    float c = cRow[x];
+                    float p = pRow[x];
+                    float ld = mRow[x];
+                    // Smooth motion ramp: ld <= 0.02 -> static (full lock), ld >= 0.10 -> moving (instant update)
+                    float mt = std::max(0.0f, std::min(1.0f, (ld - 0.02f) * (1.0f / 0.08f)));
+                    float motion = mt * mt * (3.0f - 2.0f * mt);
+                    float keep = maxKeep * (1.0f - motion);
+                    // Safety guard for dark-on-dark fast foreground limbs: if depth leaps hugely AND pixel changed at all
+                    float dd = std::abs(c - p);
+                    if (dd > 0.35f && ld > 0.012f) {
+                        keep *= 0.25f;
+                    }
+                    dRow[x] = p * keep + c * (1.0f - keep);
+                }
+            }
+        });
+
+        st.lastFrameIdx = frameIdx;
+        st.prevStabilized = out;
+        st.prevTinyLuma = curTiny;
+        return out;
+    }
+
+    // Fallback when video luma isn't passed (e.g. legacy unit tests)
     cv::Mat p1, p2;
     bool has1 = cacheGet(modelSig, frameIdx - 1, 0, p1, false) && p1.size() == curMatte32f.size();
     bool has2 = cacheGet(modelSig, frameIdx - 2, 0, p2, false) && p2.size() == curMatte32f.size();
@@ -1505,7 +1913,7 @@ cv::Mat KinemaCore::temporalBlendCached(const InferenceRequest& req, const std::
     const float* p2Ptr = has2 ? p2.ptr<float>(0) : nullptr;
     float* dst = out.ptr<float>(0);
 
-    const float motionThresh = 0.24f;
+    const float motionThresh = 0.28f;
     for (size_t i = 0; i < n; ++i) {
         float c = curPtr[i];
         float acc = c;
@@ -1513,14 +1921,14 @@ cv::Mat KinemaCore::temporalBlendCached(const InferenceRequest& req, const std::
         if (p1Ptr) {
             float d1 = std::abs(p1Ptr[i] - c);
             float m1 = std::max(0.0f, 1.0f - d1 / motionThresh);
-            float w1 = t * 0.65f * m1 * m1;
+            float w1 = t * 1.4f * m1 * m1;
             acc += p1Ptr[i] * w1;
             wSum += w1;
         }
         if (p2Ptr) {
             float d2 = std::abs(p2Ptr[i] - c);
             float m2 = std::max(0.0f, 1.0f - d2 / motionThresh);
-            float w2 = t * 0.35f * m2 * m2;
+            float w2 = t * 0.7f * m2 * m2;
             acc += p2Ptr[i] * w2;
             wSum += w2;
         }

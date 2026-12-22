@@ -409,6 +409,15 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
         return kOfxStatFailed;
     }
 
+    const int viewModeCheck = std::clamp(gSuites.getInt(pSet, kViewMode, time, 0), 0, 4);
+    const float mixCheck = static_cast<float>(gSuites.getDouble(pSet, kMasterMix, time, 1.0));
+    if ((viewModeCheck == 0 || viewModeCheck == 1) && mixCheck <= 0.001f) {
+        copyOfxPassThrough(static_cast<const uint8_t*>(srcPtr), srcRB, static_cast<uint8_t*>(dstPtr), dstRB, pd, w, h);
+        gSuites.effect->clipReleaseImage(srcImg);
+        gSuites.effect->clipReleaseImage(dstImg);
+        return kOfxStatOK;
+    }
+
     const bool flipY = (gSuites.getInt(pSet, kFlipY, time, 1) != 0);
     cv::Mat rgb32f, luma32f, alpha32f;
     ofxToFloatFrames(static_cast<const uint8_t*>(srcPtr), srcRB, pd, w, h, flipY, rgb32f, luma32f, alpha32f);
@@ -541,8 +550,7 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
     cv::Mat peopleMatte;
     if (pp.protectPeople > 0.001f || (pp.skin.aiPeopleOnly && (pp.skin.isActive() || viewMode == 4))) {
         InferenceRequest req;
-        req.kind = ModelKind::Panoptic;
-        req.panopticTarget = PanopticTarget::People;
+        req.kind = ModelKind::VideoHuman;
         req.backend = static_cast<ComputeBackend>(std::clamp(gSuites.getInt(pSet, kBackend, time, 0), 0, 3));
         req.modelsDir = gSuites.getString(pSet, kModelsDir);
         req.frameIndex = static_cast<int>(std::lround(time));

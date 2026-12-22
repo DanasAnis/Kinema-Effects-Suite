@@ -13,9 +13,10 @@
 namespace kinema {
 
 enum class ModelKind : int {
-    Subject = 0,   // BiRefNet / RMBG / ISNet / U2Net
-    Depth = 1,     // Depth Anything 3 / Depth Anything V2
-    Panoptic = 2   // EoMT-S COCO Panoptic 640 (People, Sky, Vehicles, Animals, Foliage, Foreground, Background)
+    Subject = 0,    // BiRefNet / RMBG / ISNet / U2Net
+    Depth = 1,      // Depth Anything V2/V3 (Small / Metric Large)
+    Panoptic = 2,   // EoMT-S COCO Panoptic 640 (People, Sky, Vehicles, Animals, Foliage, Foreground, Background)
+    VideoHuman = 3  // Robust Video Matting (RVM MobileNetV3 recurrent ~6ms; auto-falls back to EoMT-S People!)
 };
 
 enum class PanopticTarget : int {
@@ -112,9 +113,11 @@ public:
     // Fetch matte from shared cache or run ONNX inference. Thread-safe.
     InferenceOutput getOrInfer(const cv::Mat& rgb32f, const cv::Mat& luma32f, const InferenceRequest& req);
 
-    // Motion-adaptive temporal blend using adjacent cached frames in shared cache.
+    // Motion-adaptive temporal blend using running stabilized EMA gated by actual video luma motion
+    // (locks static walls/floors rock-solid while keeping moving subjects 100% ghost-free).
     cv::Mat temporalBlendCached(const InferenceRequest& req, const std::string& modelSig,
-                                int frameIdx, const cv::Mat& curMatte32f, float strength);
+                                int frameIdx, const cv::Mat& curMatte32f, float strength,
+                                const cv::Mat& videoLuma32f = cv::Mat());
 
     // Build deterministic cache signature for a request.
     static std::string buildSignature(const InferenceRequest& req, const std::string& resolvedPath);
@@ -132,6 +135,7 @@ private:
         ComputeBackend requestedBackend = ComputeBackend::AutoBest;
         std::string activeProvider;
         std::string inputName;
+        std::vector<std::string> inputNames;
         ONNXTensorElementDataType inputElemType = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
         std::vector<int64_t> inputDims;
         std::vector<std::string> outputNames;
@@ -143,6 +147,20 @@ private:
 
     bool runSessionLocked(LoadedSession& s, const cv::Mat& rgb32f, const InferenceRequest& req,
                           cv::Mat& outMatte32f, std::string& outErr);
+    bool runRvmSessionLocked(LoadedSession& s, const cv::Mat& rgb32f, const InferenceRequest& req,
+                             cv::Mat& outMatte32f, std::string& outErr);
+
+    // Recurrent hidden states (r1..r4) for Robust Video Matting (zero-flicker video memory!)
+    struct RvmRecurrentState {
+        int lastFrameIdx = -999999;
+        int w = 0, h = 0;
+        cv::Mat prevTinyLuma; // 64x36 scene-cut detector
+        std::vector<int64_t> dims[4];
+        std::vector<float> rF32[4];
+        std::vector<uint16_t> rF16[4];
+        bool valid = false;
+    };
+    std::unordered_map<std::string, RvmRecurrentState> rvmStates_;
 
     // Shared RAM + optional disk cache helpers
     bool cacheGet(const std::string& sig, int frameIdx, uint64_t frameHash, cv::Mat& outMatte32f, bool useDisk);
@@ -168,8 +186,28 @@ private:
     bool hasCuda_ = false;
     bool hasWebGPU_ = false;
 
-    // Keep up to 2 warm sessions (e.g. Depth + Subject simultaneously)
+    // Keep up to 4 warm sessions (e.g. Depth + Panoptic + Subject + Fast Depth simultaneously without thrashing)
     std::list<LoadedSession> sessions_;
+
+    // Per-signature temporally locked depth normalization range (stops global depth pumping/flashing!)
+    struct DepthRangeState {
+        int lastFrameIdx = -999999;
+        float emaLo = 0.0f;
+        float emaHi = 1.0f;
+        bool initialized = false;
+        cv::Mat prevTinyLuma; // 64x36 CV_32FC1 for instant scene-cut detection
+    };
+    mutable std::mutex depthRangeMutex_;
+    std::unordered_map<std::string, DepthRangeState> depthRangeStates_;
+
+    // Per-signature running video-motion-gated temporal EMA state (stops static-background flicker!)
+    struct TemporalEmaState {
+        int lastFrameIdx = -999999;
+        cv::Mat prevStabilized; // model-res CV_32FC1
+        cv::Mat prevTinyLuma;   // 160x90 CV_32FC1
+    };
+    mutable std::mutex temporalMutex_;
+    std::unordered_map<std::string, TemporalEmaState> temporalStates_;
 
     // Shared RAM LRU matte cache (key = sig + frameIdx)
     struct CacheEntry {

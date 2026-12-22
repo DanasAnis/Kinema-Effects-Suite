@@ -30,7 +30,7 @@ struct DofInstanceData {
     uint64_t depthFrameHash = 0;
     int      depthW = 0, depthH = 0;
     std::string depthSig;
-    int      depthTempQ = -1, depthSnapQ = -1;
+    int      depthTempQ = -1, depthSnapQ = -1, depthMaskMode = -1;
     cv::Mat  cachedDepthMap;
 };
 
@@ -49,6 +49,7 @@ constexpr const char* kGrouping   = "Kinema";
 constexpr const char* kId         = "com.kinema.ofx.LensDOF";
 
 // Param names
+constexpr const char* kMaskSource      = "maskSource";
 constexpr const char* kFocusMode       = "focusMode";
 constexpr const char* kFocusPoint      = "focusPoint";
 constexpr const char* kFocusSmooth     = "focusSmooth";
@@ -80,12 +81,19 @@ constexpr const char* kRefreshRev      = "refreshRev";
 
 InferenceRequest readDepthRequest(OfxParamSetHandle pSet, double time) {
     InferenceRequest r;
-    r.kind = ModelKind::Depth;
+    const int maskMode = std::clamp(gSuites.getInt(pSet, kMaskSource, time, 0), 0, 3);
+    if (maskMode == 2) {
+        r.kind = ModelKind::VideoHuman;
+    } else if (maskMode == 3) {
+        r.kind = ModelKind::Subject;
+    } else {
+        r.kind = ModelKind::Depth;
+    }
     r.backend = static_cast<ComputeBackend>(std::clamp(gSuites.getInt(pSet, kBackend, time, 0), 0, 3));
     r.modelsDir = gSuites.getString(pSet, kModelsDir);
     r.customModelFile = gSuites.getString(pSet, kCustomFile);
-    int q = gSuites.getInt(pSet, kDepthQuality, time, 1);
-    r.depthLongSide = (q == 0) ? 364 : ((q == 2) ? 644 : 504);
+    int q = gSuites.getInt(pSet, kDepthQuality, time, 0);
+    r.depthLongSide = (q == 3) ? 252 : ((q == 0) ? 364 : ((q == 2) ? 644 : 504));
     r.skyToFar = (gSuites.getInt(pSet, kSkyToFar, time, 1) != 0);
     r.frameIndex = static_cast<int>(std::lround(time));
     int sIdx = std::clamp(gSuites.getInt(pSet, kFrameStride, time, 0), 0, 2);
@@ -138,6 +146,15 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff) {
     constexpr const char* kGrpAI     = "grpAICache";
 
     // --- Core Focus Controls ---
+    gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kMaskSource, &p);
+    gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Mask / Depth");
+    gSuites.prop->propSetString(p, kOfxParamPropHint, 0, "Cinema Planes (low-flicker 3D depth), Full 3D Depth, fast AI People portrait bokeh, or AI Subject cutout");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "3D Depth (Cinema Planes)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "3D Depth (Full)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "AI People (Fast Video)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "AI Subject (BiRefNet)");
+    gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
+
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kFocusMode, &p);
     gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Focus Mode");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Manual Distance (Rack)");
@@ -223,7 +240,8 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff) {
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "Fast (364px)");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "Balanced (504px)");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "High (644px)");
-    gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 1);
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 3, "Ultra Fast (252px)");
+    gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 0);
     gSuites.setParent(p, kGrpAI);
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kFrameStride, &p);
@@ -236,7 +254,7 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff) {
 
     gSuites.defineBool(pSet, kUseDiskCache, "Disk Cache", "Persist compressed depth maps to ~/.cache/kinema", 0, kGrpAI);
     gSuites.defineDouble(pSet, kEdgeSnap, "Edge Snap", "Snap depth boundaries to crisp video edges", 0.65, 0.0, 1.0, 0.0, 1.0, false, kGrpAI);
-    gSuites.defineDouble(pSet, kTemporal, "Temporal", "Smooth frame-to-frame depth flicker", 0.35, 0.0, 1.0, 0.0, 1.0, false, kGrpAI);
+    gSuites.defineDouble(pSet, kTemporal, "Temporal", "Video-motion-gated anti-flicker stabilization", 0.65, 0.0, 1.0, 0.0, 1.0, false, kGrpAI);
     gSuites.defineBool(pSet, kSkyToFar, "Sky Far", "Keep sky at infinity depth", 1, kGrpAI);
     gSuites.defineBool(pSet, kFlipY, "Flip Y", "Enabled for bottom-up OpenFX hosts (Lightworks)", 1, kGrpAI);
 
@@ -341,14 +359,24 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
         return kOfxStatFailed;
     }
 
+    const int viewMode = std::clamp(gSuites.getInt(pSet, kViewMode, time, 0), 0, 4);
+    const float maxBlurPx = static_cast<float>(gSuites.getDouble(pSet, kMaxBlur, time, 16.0));
+    if ((viewMode == 0 || viewMode == 4) && maxBlurPx <= 0.25f) {
+        copyOfxPassThrough(static_cast<const uint8_t*>(srcPtr), srcRB, static_cast<uint8_t*>(dstPtr), dstRB, pd, w, h);
+        gSuites.effect->clipReleaseImage(srcImg);
+        gSuites.effect->clipReleaseImage(dstImg);
+        return kOfxStatOK;
+    }
+
     const bool flipY = (gSuites.getInt(pSet, kFlipY, time, 1) != 0);
+    const int maskMode = std::clamp(gSuites.getInt(pSet, kMaskSource, time, 0), 0, 3);
     cv::Mat rgb32f, luma32f, alpha32f;
     ofxToFloatFrames(static_cast<const uint8_t*>(srcPtr), srcRB, pd, w, h, flipY, rgb32f, luma32f, alpha32f);
 
     InferenceRequest req = readDepthRequest(pSet, time);
     const std::string resolved = KinemaCore::resolveModelPath(req.kind, req.modelsDir, req.customModelFile);
     const std::string sig = KinemaCore::buildSignature(req, resolved);
-    const float tempS = static_cast<float>(gSuites.getDouble(pSet, kTemporal, time, 0.35));
+    const float tempS = static_cast<float>(gSuites.getDouble(pSet, kTemporal, time, 0.65));
     const float snap  = static_cast<float>(gSuites.getDouble(pSet, kEdgeSnap, time, 0.65));
     const int tempQ = static_cast<int>(std::lround(tempS * 100.0f));
     const int snapQ = static_cast<int>(std::lround(snap * 100.0f));
@@ -362,7 +390,8 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
         if (!dInst->cachedDepthMap.empty() &&
             dInst->depthFrameIdx == req.frameIndex && dInst->depthFrameHash == fHash &&
             dInst->depthW == w && dInst->depthH == h && dInst->depthSig == sig &&
-            dInst->depthTempQ == tempQ && dInst->depthSnapQ == snapQ) {
+            dInst->depthTempQ == tempQ && dInst->depthSnapQ == snapQ &&
+            dInst->depthMaskMode == maskMode) {
             depthMap = dInst->cachedDepthMap;
             hitDepth = true;
         }
@@ -375,7 +404,13 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
             gSuites.effect->clipReleaseImage(dstImg);
             return kOfxStatOK;
         }
-        cv::Mat stableDepth = KinemaCore::instance().temporalBlendCached(req, sig, req.frameIndex, inf.matte32f, tempS);
+        cv::Mat stableDepth = KinemaCore::instance().temporalBlendCached(req, sig, req.frameIndex, inf.matte32f, tempS, luma32f);
+        if (maskMode == 0) {
+            stableDepth = simplifyDepthCinemaPlanes(stableDepth);
+        } else if (maskMode == 2 || maskMode == 3) {
+            // Portrait Cutout Bokeh: subject = 0.0 (razor-sharp foreground), background = 1.0 (creamy bokeh)
+            stableDepth = 1.0f - stableDepth;
+        }
         depthMap = refineMatteWithGuide(stableDepth, luma32f, snap);
         if (dInst) {
             std::lock_guard<std::mutex> lk(dInst->mtx);
@@ -384,6 +419,7 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
             dInst->depthW = w; dInst->depthH = h;
             dInst->depthSig = sig;
             dInst->depthTempQ = tempQ; dInst->depthSnapQ = snapQ;
+            dInst->depthMaskMode = maskMode;
             dInst->cachedDepthMap = depthMap;
         }
     }
@@ -391,7 +427,10 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
     LensDofParams dp;
     const int focusMode = gSuites.getInt(pSet, kFocusMode, time, 0);
     float reticleX = 0.5f, reticleY = 0.5f;
-    if (focusMode == 1) {
+    if (maskMode == 2 || maskMode == 3) {
+        // AI People / Subject cutout mode: lock focal plane cleanly to foreground subject (0.0)
+        dp.focusDepth = 0.05f;
+    } else if (focusMode == 1) {
         double fx = 0.5, fy = 0.5;
         gSuites.getDouble2D(pSet, kFocusPoint, time, fx, fy);
         if (fx > 1.5 || fy > 1.5) {
@@ -430,7 +469,7 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
     }
 
     dp.focusRange      = static_cast<float>(gSuites.getDouble(pSet, kFocusRange, time, 0.15));
-    dp.maxBlurPx       = static_cast<float>(gSuites.getDouble(pSet, kMaxBlur, time, 16.0));
+    dp.maxBlurPx       = maxBlurPx;
     dp.nearBlurScale   = static_cast<float>(gSuites.getDouble(pSet, kNearBlur, time, 1.0));
     dp.farBlurScale    = static_cast<float>(gSuites.getDouble(pSet, kFarBlur, time, 1.0));
     dp.highlightBoost  = static_cast<float>(gSuites.getDouble(pSet, kBokehHighlights, time, 0.65));
@@ -440,7 +479,6 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
     dp.sampleCount     = (bokehQual == 0) ? 16 : 24;
     const bool fastHalfRes = true;
 
-    const int viewMode = std::clamp(gSuites.getInt(pSet, kViewMode, time, 0), 0, 4);
     cv::Mat outRgb;
 
     if (viewMode == 2) {

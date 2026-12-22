@@ -80,13 +80,12 @@ InferenceRequest readReq(OfxParamSetHandle pSet, double time) {
     InferenceRequest r;
     int src = std::clamp(gSuites.getInt(pSet, kMaskSource, time, 2), 0, 2);
     if (src == 0) {
-        r.kind = ModelKind::Panoptic;
-        r.panopticTarget = PanopticTarget::People;
+        r.kind = ModelKind::VideoHuman;
     } else if (src == 1) {
         r.kind = ModelKind::Subject;
     } else {
         r.kind = ModelKind::Depth;
-        r.depthLongSide = 504;
+        r.depthLongSide = 364;
         r.skyToFar = true;
     }
     r.backend = static_cast<ComputeBackend>(std::clamp(gSuites.getInt(pSet, kBackend, time, 0), 0, 3));
@@ -143,7 +142,7 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff) {
 
     gSuites.param->paramDefine(pSet, kOfxParamTypeChoice, kMaskSource, &p);
     gSuites.prop->propSetString(p, kOfxPropLabel, 0, "Detection");
-    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "AI People (EoMT-S)");
+    gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 0, "AI People (Fast Video)");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 1, "AI Subject (BiRefNet)");
     gSuites.prop->propSetString(p, kOfxParamPropChoiceOption, 2, "AI 3D Depth (Near)");
     gSuites.prop->propSetInt(p, kOfxParamPropDefault, 0, 2);
@@ -182,7 +181,7 @@ OfxStatus onDescribeInContext(OfxImageEffectHandle eff) {
     gSuites.defineDouble(pSet, kEdgeSnap,    "Edge Snap",   "Snap subject edge to crisp video pixels", 0.65, 0.0, 1.0, 0.0, 1.0, false, kGrpMatte);
     gSuites.defineDouble(pSet, kChoke,       "Choke",       "Shrink (<0) or expand (>0) subject matte (px)", 0.0, -15.0, 15.0, -8.0, 8.0, true, kGrpMatte);
     gSuites.defineDouble(pSet, kFeather,     "Feather",     "Soft blend transition between subject & bg (px)", 5.0, 0.0, 30.0, 0.0, 18.0, true, kGrpMatte);
-    gSuites.defineDouble(pSet, kTemporal,    "Temporal",    "Reduce frame-to-frame edge flicker", 0.35, 0.0, 1.0, 0.0, 1.0, false, kGrpMatte);
+    gSuites.defineDouble(pSet, kTemporal,    "Temporal",    "Video-motion-gated anti-flicker stabilization", 0.65, 0.0, 1.0, 0.0, 1.0, false, kGrpMatte);
 
     defineBakeParams(gSuites, pSet, "Subject Mask");
 
@@ -254,7 +253,7 @@ OfxStatus onInstanceChanged(OfxImageEffectHandle inst, OfxPropertySetHandle inAr
 
     {
         InferenceRequest req = readReq(pSet, time);
-        const char* tag = (req.kind == ModelKind::Panoptic) ? "people"
+        const char* tag = (req.kind == ModelKind::VideoHuman || req.kind == ModelKind::Panoptic) ? "people"
                         : (req.kind == ModelKind::Subject)  ? "subject"
                                                             : "depth";
         if (handleBakeButtonAction(gSuites, inst, pSet, name, time, req,
@@ -331,6 +330,15 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
         return kOfxStatFailed;
     }
 
+    const int viewMode = std::clamp(gSuites.getInt(pSet, kViewMode, time, 0), 0, 2);
+    const float mixCheck = static_cast<float>(gSuites.getDouble(pSet, kMasterMix, time, 1.0));
+    if ((viewMode == 0 || viewMode == 2) && mixCheck <= 0.001f) {
+        copyOfxPassThrough(static_cast<const uint8_t*>(srcPtr), srcRB, static_cast<uint8_t*>(dstPtr), dstRB, pd, w, h);
+        gSuites.effect->clipReleaseImage(srcImg);
+        gSuites.effect->clipReleaseImage(dstImg);
+        return kOfxStatOK;
+    }
+
     const bool flipY = (gSuites.getInt(pSet, kFlipY, time, 1) != 0);
     cv::Mat rgb32f, luma32f, alpha32f;
     ofxToFloatFrames(static_cast<const uint8_t*>(srcPtr), srcRB, pd, w, h, flipY, rgb32f, luma32f, alpha32f);
@@ -338,7 +346,7 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
     InferenceRequest req = readReq(pSet, time);
     const std::string resolved = KinemaCore::resolveModelPath(req.kind, req.modelsDir, req.customModelFile);
     const std::string sig = KinemaCore::buildSignature(req, resolved);
-    const float tempS = static_cast<float>(gSuites.getDouble(pSet, kTemporal, time, 0.35));
+    const float tempS = static_cast<float>(gSuites.getDouble(pSet, kTemporal, time, 0.65));
     const float snap  = static_cast<float>(gSuites.getDouble(pSet, kEdgeSnap, time, 0.65));
     const float split = static_cast<float>(gSuites.getDouble(pSet, kDepthCutoff, time, 0.45));
     const float choke = static_cast<float>(gSuites.getDouble(pSet, kChoke, time, 0.0));
@@ -374,7 +382,8 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
             gSuites.effect->clipReleaseImage(dstImg);
             return kOfxStatOK;
         }
-        cv::Mat stable = KinemaCore::instance().temporalBlendCached(req, sig, req.frameIndex, inf.matte32f, tempS);
+        cv::Mat stable = KinemaCore::instance().temporalBlendCached(req, sig, req.frameIndex, inf.matte32f, tempS, luma32f);
+        if (req.kind == ModelKind::Depth) stable = simplifyDepthCinemaPlanes(stable);
         cv::Mat refined = refineMatteWithGuide(stable, luma32f, snap);
 
         MatteShapeParams sp;
@@ -397,7 +406,6 @@ OfxStatus onRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs) {
         }
     }
 
-    const int viewMode = std::clamp(gSuites.getInt(pSet, kViewMode, time, 0), 0, 2);
     cv::Mat outRgb;
     if (viewMode == 1) {
         outRgb.create(h, w, CV_32FC3);

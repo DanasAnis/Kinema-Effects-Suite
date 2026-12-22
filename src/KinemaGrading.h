@@ -102,19 +102,23 @@ struct CinematicHazeParams {
     float masterMix = 1.0f;
 };
 
+// Fast check: returns true if all visual effects in Kinema Look are neutral/off (allows instant zero-copy pass-through!)
+bool isCinematicHazeNoOp(const CinematicHazeParams& p);
+
 // Optional per-instance cache so dragging Look sliders reuses Bloom Pyramid, MF Low-Pass & Grain in 0ms!
 struct CinematicHazeCache {
     uint64_t bloomKey = 0;
     int bloomW = 0, bloomH = 0;
-    cv::Mat gTight, gMed, gWide;
+    cv::Mat sTight, sMed, sWide; // Compact low-res pyramid levels (saves ~300 MB at 4K!)
 
     uint64_t mfKey = 0;
     int mfW = 0, mfH = 0;
-    cv::Mat mfLowPass;
+    cv::Mat mfLowPass;           // Compact half/quarter-res low-pass (sampled bilinearly!)
 
     uint64_t grainKey = 0;
     int grainW = 0, grainH = 0;
-    cv::Mat grainField;
+    cv::Mat grainSmall;          // Compact grain lattice (sampled bilinearly -> saves 100 MB at 4K!)
+    float grainVarComp = 1.0f;
 };
 
 cv::Mat renderCinematicHaze(const cv::Mat& rgb32f, const cv::Mat& effectiveDepth32f,

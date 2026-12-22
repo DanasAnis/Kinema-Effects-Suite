@@ -37,6 +37,10 @@ void copyOfxPassThrough(const uint8_t* srcData, int srcRowBytes,
 // Guided-filter edge-aware upsampling of model-res matte to full video resolution.
 cv::Mat refineMatteWithGuide(const cv::Mat& rawMatte32f, const cv::Mat& lumaGuide32f, float edgeSnap);
 
+// Simplify a 3D depth map into calm, low-flicker Cinema Planes: keeps foreground subjects crisp,
+// anchors the floor smoothly, and suppresses high-frequency background depth chatter.
+cv::Mat simplifyDepthCinemaPlanes(const cv::Mat& depth32f);
+
 // Apply cutoff, gamma, choke/grow, feather, and invert.
 cv::Mat shapeMatte(const cv::Mat& matte32f, const MatteShapeParams& p);
 

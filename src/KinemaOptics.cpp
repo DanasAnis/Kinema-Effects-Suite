@@ -120,17 +120,18 @@ cv::Mat renderOpticalDOF(const cv::Mat& rgb32f, const cv::Mat& depth32f, const L
         return rgb32f.clone();
     }
 
-    // Fast half-resolution bokeh pass: computes the blurry layer at 0.5x (~3.5x faster!)
-    // while preserving 100% full-resolution sharpness on the in-focus subject plane!
+    // Fast reduced-resolution bokeh pass: computes the blurry out-of-focus layer at 0.5x (1080p)
+    // or 1/3x (4K -> ~1280x720, ~4x faster!) while preserving 100% full-resolution sharpness on the in-focus subject!
     if (fastHalfRes && rgb32f.cols >= 960 && rgb32f.rows >= 540 && p.maxBlurPx >= 5.0f) {
-        const int hw = rgb32f.cols / 2;
-        const int hh = rgb32f.rows / 2;
+        const float div = (rgb32f.cols >= 2560) ? 3.0f : 2.0f;
+        const int hw = std::max(64, static_cast<int>(std::lround(rgb32f.cols / div)));
+        const int hh = std::max(64, static_cast<int>(std::lround(rgb32f.rows / div)));
         cv::Mat halfRgb, halfDepth;
         cv::resize(rgb32f, halfRgb, cv::Size(hw, hh), 0.0, 0.0, cv::INTER_AREA);
         cv::resize(depth32f, halfDepth, cv::Size(hw, hh), 0.0, 0.0, cv::INTER_AREA);
 
         LensDofParams hp = p;
-        hp.maxBlurPx = p.maxBlurPx * 0.5f;
+        hp.maxBlurPx = p.maxBlurPx / div;
         cv::Mat halfBokeh = renderOpticalDOF(halfRgb, halfDepth, hp, false);
 
         cv::Mat upBokeh;

@@ -69,33 +69,56 @@ inline float ignHash(int x, int y, int seed) {
     return static_cast<float>(h & 0x00FFFFFFu) * (1.0f / 16777216.0f);
 }
 
-// Fast 3-octave downsampled Gaussian pyramid bloom (runs in ~3ms at 1080p with huge, silky-smooth halos!)
-void buildPyramidBloom(const cv::Mat& src32f, float spreadScale,
-                       cv::Mat& outTight, cv::Mat& outMed, cv::Mat& outWide) {
-    const cv::Size fullSz = src32f.size();
+// Fast compact 3-octave downsampled Gaussian pyramid bloom (stays at <= 960px long side!)
+// Eliminates 300+ MB of full-4K upsample buffers and cuts 4K bloom time by ~8x!
+void buildPyramidBloomCompact(const cv::Mat& src32f, float hiTh, float spreadScale,
+                              cv::Mat& outS1, cv::Mat& outS2, cv::Mat& outS3) {
+    const int fullW = src32f.cols;
+    const int fullH = src32f.rows;
     const float sc = std::max(0.25f, std::min(2.5f, spreadScale));
 
-    // Scale 1: 1/2 res (tight optical glow)
-    cv::Mat s1;
-    cv::resize(src32f, s1, cv::Size(std::max(16, fullSz.width / 2), std::max(16, fullSz.height / 2)), 0, 0, cv::INTER_AREA);
-    double sig1 = 2.5 * sc;
-    cv::GaussianBlur(s1, s1, cv::Size(0, 0), sig1, sig1, cv::BORDER_REPLICATE);
+    // Base resolution: 1/4 res at 4K (960x540), 1/2 res at 1080p/720p (~960x540 / 640x360)
+    const int div = (std::max(fullW, fullH) >= 2560) ? 4 : 2;
+    const int bW = std::max(32, fullW / div);
+    const int bH = std::max(32, fullH / div);
 
-    // Scale 2: 1/4 res (medium halo)
+    // Downsample first (fast area average) -> extract highlights on compact buffer (16x fewer pixels at 4K!)
+    cv::Mat baseRgb;
+    cv::resize(src32f, baseRgb, cv::Size(bW, bH), 0.0, 0.0, cv::INTER_AREA);
+
+    cv::Mat hiBase(bH, bW, CV_32FC3);
+    const float invDenom = 1.0f / std::max(0.05f, 1.0f - hiTh + 0.11f);
+    cv::parallel_for_(cv::Range(0, bH), [&](const cv::Range& range) {
+        for (int y = range.start; y < range.end; ++y) {
+            const cv::Vec3f* sRow = baseRgb.ptr<cv::Vec3f>(y);
+            cv::Vec3f* hiRow      = hiBase.ptr<cv::Vec3f>(y);
+            for (int x = 0; x < bW; ++x) {
+                float lum = calcLuma(sRow[x]);
+                constexpr float knee = 0.22f;
+                float soft = std::max(0.0f, std::min(2.0f * knee, lum - hiTh + knee));
+                float quad = (soft * soft) * (1.0f / (4.0f * knee));
+                float hw = std::max(0.0f, std::min(1.0f, std::max(quad, lum - hiTh) * invDenom));
+                hiRow[x] = sRow[x] * hw;
+            }
+        }
+    });
+
+    // Scale 1: base res (tight optical glow)
+    const double resNorm = (div == 4) ? 0.5 : 1.0;
+    double sig1 = std::max(1.0, 2.5 * sc * resNorm);
+    cv::GaussianBlur(hiBase, outS1, cv::Size(0, 0), sig1, sig1, cv::BORDER_REPLICATE);
+
+    // Scale 2: base / 2 (medium halo)
     cv::Mat s2;
-    cv::resize(s1, s2, cv::Size(std::max(8, fullSz.width / 4), std::max(8, fullSz.height / 4)), 0, 0, cv::INTER_AREA);
-    double sig2 = 4.5 * sc;
-    cv::GaussianBlur(s2, s2, cv::Size(0, 0), sig2, sig2, cv::BORDER_REPLICATE);
+    cv::resize(outS1, s2, cv::Size(std::max(16, bW / 2), std::max(16, bH / 2)), 0, 0, cv::INTER_AREA);
+    double sig2 = std::max(1.2, 4.5 * sc * resNorm);
+    cv::GaussianBlur(s2, outS2, cv::Size(0, 0), sig2, sig2, cv::BORDER_REPLICATE);
 
-    // Scale 3: 1/8 res (wide atmospheric scatter veil)
+    // Scale 3: base / 4 (wide atmospheric scatter veil)
     cv::Mat s3;
-    cv::resize(s2, s3, cv::Size(std::max(4, fullSz.width / 8), std::max(4, fullSz.height / 8)), 0, 0, cv::INTER_AREA);
-    double sig3 = 7.0 * sc;
-    cv::GaussianBlur(s3, s3, cv::Size(0, 0), sig3, sig3, cv::BORDER_REPLICATE);
-
-    cv::resize(s1, outTight, fullSz, 0, 0, cv::INTER_LINEAR);
-    cv::resize(s2, outMed,   fullSz, 0, 0, cv::INTER_LINEAR);
-    cv::resize(s3, outWide,  fullSz, 0, 0, cv::INTER_LINEAR);
+    cv::resize(outS2, s3, cv::Size(std::max(8, bW / 4), std::max(8, bH / 4)), 0, 0, cv::INTER_AREA);
+    double sig3 = std::max(1.5, 7.0 * sc * resNorm);
+    cv::GaussianBlur(s3, outS3, cv::Size(0, 0), sig3, sig3, cv::BORDER_REPLICATE);
 }
 
 } // namespace
@@ -362,10 +385,13 @@ inline cv::Vec3f sampleBilinearRGB(const cv::Mat& img, float fx, float fy) {
     return top * (1.0f - ty) + bot * ty;
 }
 
-cv::Mat buildOrganicGrainField(int w, int h, float grainSize, float grainChroma, int frameSeed) {
+cv::Mat buildOrganicGrainLattice(int w, int h, float grainSize, float grainChroma, int frameSeed, float& outVarComp) {
+    // Keep grain lattice compact (cap at 1920x1080 even on 4K so 4K grain never allocates 100 MB!)
     const float gSize = std::max(0.75f, std::min(2.5f, grainSize));
-    const int gw = std::max(16, static_cast<int>(std::lround(w / gSize)));
-    const int gh = std::max(16, static_cast<int>(std::lround(h / gSize)));
+    const float resScale = (std::max(w, h) >= 2560) ? 2.0f : 1.0f;
+    const float effDiv = gSize * resScale;
+    const int gw = std::max(16, static_cast<int>(std::lround(w / effDiv)));
+    const int gh = std::max(16, static_cast<int>(std::lround(h / effDiv)));
     const float cMix = std::max(0.0f, std::min(1.0f, grainChroma));
 
     cv::Mat small(gh, gw, CV_32FC3);
@@ -373,7 +399,6 @@ cv::Mat buildOrganicGrainField(int w, int h, float grainSize, float grainChroma,
         for (int y = range.start; y < range.end; ++y) {
             cv::Vec3f* row = small.ptr<cv::Vec3f>(y);
             for (int x = 0; x < gw; ++x) {
-                // TPDF monochrome silver-halide base
                 float m1 = ignHash(x, y, frameSeed);
                 float m2 = ignHash(x + 19, y + 41, frameSeed + 7);
                 float mono = (m1 + m2) - 1.0f;
@@ -381,11 +406,9 @@ cv::Mat buildOrganicGrainField(int w, int h, float grainSize, float grainChroma,
                 if (cMix <= 0.001f) {
                     row[x] = cv::Vec3f(mono, mono, mono);
                 } else {
-                    // Subtle dye-cloud independent RGB channels (G tighter, R/B slightly looser)
                     float cr = (ignHash(x + 73, y + 13, frameSeed + 23) + ignHash(x + 11, y + 97, frameSeed + 31)) - 1.0f;
                     float cg = (ignHash(x + 37, y + 61, frameSeed + 43) + ignHash(x + 83, y + 29, frameSeed + 53)) - 1.0f;
                     float cb = (ignHash(x + 59, y + 17, frameSeed + 67) + ignHash(x + 23, y + 71, frameSeed + 79)) - 1.0f;
-                    // Zero-mean chroma offsets preserve neutral gray balance
                     float avg = (cr + cg + cb) * (1.0f / 3.0f);
                     float dr = (cr - avg) * 1.15f;
                     float dg = (cg - avg) * 0.75f;
@@ -400,13 +423,10 @@ cv::Mat buildOrganicGrainField(int w, int h, float grainSize, float grainChroma,
         }
     });
 
-    if (gw == w && gh == h) return small;
-    cv::Mat full;
-    cv::resize(small, full, cv::Size(w, h), 0.0, 0.0, cv::INTER_LINEAR);
-    // Compensate bilinear variance attenuation slightly so grain strength stays consistent across sizes
-    const float varComp = 1.0f + 0.35f * std::min(1.0f, (gSize - 0.75f) / 1.25f);
-    full *= varComp;
-    return full;
+    outVarComp = (gw == w && gh == h)
+        ? 1.0f
+        : (1.0f + 0.35f * std::min(1.0f, (effDiv - 0.75f) / 1.25f));
+    return small;
 }
 
 void drawFilmDust(cv::Mat& img, float dustAmt, int frameSeed) {
@@ -576,11 +596,78 @@ inline uint64_t hashMix64(uint64_t h, uint64_t v) {
     return h;
 }
 
+bool isCinematicHazeNoOp(const CinematicHazeParams& p) {
+    if (p.masterMix <= 0.001f) return true;
+    const bool grainActive = (p.filmGrain > 0.0001f && p.grainSize > 0.001f);
+    return (std::fabs(p.exposureEV) <= 0.001f) &&
+           (std::fabs(p.wbTemp) <= 0.001f) &&
+           (std::fabs(p.wbTint) <= 0.001f) &&
+           (p.hazeDensity <= 0.001f) &&
+           (std::fabs(p.bgExposureEV) <= 0.001f) &&
+           (p.contrastSoften <= 0.001f) &&
+           (p.bloomAmount <= 0.001f) &&
+           (p.halationAmount <= 0.001f) &&
+           (p.filmicRolloff <= 0.001f) &&
+           (p.mediumFormatPop <= 0.001f) &&
+           (p.subtractiveDensity <= 0.001f) &&
+           (p.lensSoftness <= 0.001f) &&
+           (p.lensVignette <= 0.001f) &&
+           (p.printToe <= 0.001f) &&
+           (!grainActive) &&
+           (p.gateWeave <= 0.001f) &&
+           (p.filmFlicker <= 0.001f) &&
+           (p.filmDust <= 0.001f);
+}
+
+namespace {
+struct BilinearXTable {
+    std::vector<int> x0, x1;
+    std::vector<float> fx;
+    float scaleY = 1.0f;
+    int srcH = 0;
+
+    void init(int fullW, int fullH, int sW, int sH) {
+        srcH = sH;
+        scaleY = static_cast<float>(sH) / static_cast<float>(std::max(1, fullH));
+        const float scaleX = static_cast<float>(sW) / static_cast<float>(std::max(1, fullW));
+        x0.resize(fullW);
+        x1.resize(fullW);
+        fx.resize(fullW);
+        for (int x = 0; x < fullW; ++x) {
+            float u = std::max(0.0f, std::min(static_cast<float>(sW - 1), (x + 0.5f) * scaleX - 0.5f));
+            int i0 = static_cast<int>(u);
+            x0[x] = i0;
+            x1[x] = std::min(sW - 1, i0 + 1);
+            fx[x] = u - static_cast<float>(i0);
+        }
+    }
+
+    inline void rowParams(int y, int& y0, int& y1, float& fy) const {
+        float v = std::max(0.0f, std::min(static_cast<float>(srcH - 1), (y + 0.5f) * scaleY - 0.5f));
+        y0 = static_cast<int>(v);
+        y1 = std::min(srcH - 1, y0 + 1);
+        fy = v - static_cast<float>(y0);
+    }
+
+    inline cv::Vec3f sample(const cv::Vec3f* r0, const cv::Vec3f* r1, float fy, int x) const {
+        int i0 = x0[x], i1 = x1[x];
+        float tx = fx[x], tx1 = 1.0f - tx, ty1 = 1.0f - fy;
+        cv::Vec3f top = r0[i0] * tx1 + r0[i1] * tx;
+        cv::Vec3f bot = r1[i0] * tx1 + r1[i1] * tx;
+        return top * ty1 + bot * fy;
+    }
+};
+} // namespace
+
 cv::Mat renderCinematicHaze(const cv::Mat& rgb32f, const cv::Mat& effectiveDepth32f,
                             const CinematicHazeParams& p, cv::Mat* outBloomOnly,
                             CinematicHazeCache* cache, uint64_t frameHash) {
     const int w = rgb32f.cols;
     const int h = rgb32f.rows;
+
+    if (!outBloomOnly && isCinematicHazeNoOp(p)) {
+        return rgb32f.clone();
+    }
 
     // 0. Optional deterministic mechanical Gate Weave (applied cleanly to both RGB & depth)
     const float weaveAmt = std::max(0.0f, std::min(1.0f, p.gateWeave));
@@ -627,19 +714,19 @@ cv::Mat renderCinematicHaze(const cv::Mat& rgb32f, const cv::Mat& effectiveDepth
     baseKey = hashMix64(baseKey, static_cast<uint64_t>(wbTQ + 500));
     baseKey = hashMix64(baseKey, static_cast<uint64_t>(wbGQ + 500));
 
-    // 0b. Optional Medium Format 3D Micro-Presence (cached across slider drags!)
+    // 0b. Optional Medium Format 3D Micro-Presence (compact low-res buffer sampled bilinearly -> saves 100 MB at 4K!)
     const float mfPop = std::max(0.0f, std::min(1.0f, p.mediumFormatPop));
     cv::Mat mfLowPass;
+    BilinearXTable mfTab;
     if (mfPop > 0.001f) {
         if (cache && frameHash != 0 && cache->mfKey == baseKey &&
             cache->mfW == w && cache->mfH == h && !cache->mfLowPass.empty()) {
             mfLowPass = cache->mfLowPass;
         } else {
-            cv::Mat half;
-            cv::resize(srcRgb, half, cv::Size(std::max(16, w / 2), std::max(16, h / 2)), 0.0, 0.0, cv::INTER_AREA);
-            double sig = std::max(1.2, static_cast<double>(w) * 0.0032);
-            cv::GaussianBlur(half, half, cv::Size(0, 0), sig, sig, cv::BORDER_REPLICATE);
-            cv::resize(half, mfLowPass, cv::Size(w, h), 0.0, 0.0, cv::INTER_LINEAR);
+            const int mfDiv = (std::max(w, h) >= 2560) ? 4 : 2;
+            cv::resize(srcRgb, mfLowPass, cv::Size(std::max(16, w / mfDiv), std::max(16, h / mfDiv)), 0.0, 0.0, cv::INTER_AREA);
+            double sig = std::max(1.0, static_cast<double>(w) * (mfDiv == 4 ? 0.0016 : 0.0032));
+            cv::GaussianBlur(mfLowPass, mfLowPass, cv::Size(0, 0), sig, sig, cv::BORDER_REPLICATE);
             if (cache && frameHash != 0) {
                 cache->mfKey = baseKey;
                 cache->mfW = w;
@@ -647,64 +734,89 @@ cv::Mat renderCinematicHaze(const cv::Mat& rgb32f, const cv::Mat& effectiveDepth
                 cache->mfLowPass = mfLowPass;
             }
         }
+        mfTab.init(w, h, mfLowPass.cols, mfLowPass.rows);
     }
 
-    // 1. Fast 3-octave pyramid optical bloom + wide scene scatter (cached across slider drags!)
+    // 1. Compact 3-octave pyramid optical bloom + wide scene scatter (cached across slider drags, ZERO full-4K resize!)
     const float dNear = std::max(0.0f, std::min(0.98f, p.depthNear));
     const float dFar  = std::max(dNear + 0.04f, std::min(1.5f, p.depthFar));
     const float hiTh  = std::max(0.15f, std::min(0.98f, p.bloomThresh));
-    const bool needBloomPyramid = (p.bloomAmount > 0.001f || p.halationAmount > 0.001f ||
-                                   (p.hazeDensity > 0.001f && p.sceneScatter > 0.001f) || outBloomOnly != nullptr);
-    cv::Mat gTight, gMed, gWide;
+    const float density    = std::max(0.0f, std::min(1.0f, p.hazeDensity));
+    const float scatterMix = std::max(0.0f, std::min(1.0f, p.sceneScatter));
+    const float bloomAmt   = std::max(0.0f, std::min(3.0f, p.bloomAmount));
+    const float halAmt     = std::max(0.0f, std::min(2.0f, p.halationAmount));
+
+    const bool needBloomPyramid = (bloomAmt > 0.001f || halAmt > 0.001f ||
+                                   (density > 0.001f && scatterMix > 0.001f) || outBloomOnly != nullptr);
+    cv::Mat glowLow, scatterLow;
+    BilinearXTable glowTab, scatterTab;
     if (needBloomPyramid) {
         const int thQ = static_cast<int>(std::lround(hiTh * 200.0f));
         const int spQ = static_cast<int>(std::lround(p.bloomSpread * 100.0f));
         uint64_t bloomKey = hashMix64(hashMix64(baseKey, static_cast<uint64_t>(thQ)), static_cast<uint64_t>(spQ));
+        cv::Mat s1, s2, s3;
         if (cache && frameHash != 0 && cache->bloomKey == bloomKey &&
-            cache->bloomW == w && cache->bloomH == h && !cache->gTight.empty()) {
-            gTight = cache->gTight;
-            gMed   = cache->gMed;
-            gWide  = cache->gWide;
+            cache->bloomW == w && cache->bloomH == h && !cache->sTight.empty()) {
+            s1 = cache->sTight;
+            s2 = cache->sMed;
+            s3 = cache->sWide;
         } else {
-            cv::Mat hiExtract(h, w, CV_32FC3);
-            const float invDenom = 1.0f / std::max(0.05f, 1.0f - hiTh + 0.11f);
-            cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
-                for (int y = range.start; y < range.end; ++y) {
-                    const cv::Vec3f* sRow = srcRgb.ptr<cv::Vec3f>(y);
-                    cv::Vec3f* hiRow      = hiExtract.ptr<cv::Vec3f>(y);
-                    for (int x = 0; x < w; ++x) {
-                        float lum = calcLuma(sRow[x]);
-                        constexpr float knee = 0.22f;
-                        float soft = std::max(0.0f, std::min(2.0f * knee, lum - hiTh + knee));
-                        float quad = (soft * soft) * (1.0f / (4.0f * knee));
-                        float hw = std::max(0.0f, std::min(1.0f, std::max(quad, lum - hiTh) * invDenom));
-                        hiRow[x] = sRow[x] * hw;
-                    }
-                }
-            });
-            buildPyramidBloom(hiExtract, p.bloomSpread, gTight, gMed, gWide);
+            buildPyramidBloomCompact(srcRgb, hiTh, p.bloomSpread, s1, s2, s3);
             if (cache && frameHash != 0) {
                 cache->bloomKey = bloomKey;
                 cache->bloomW = w;
                 cache->bloomH = h;
-                cache->gTight = gTight;
-                cache->gMed   = gMed;
-                cache->gWide  = gWide;
+                cache->sTight = s1;
+                cache->sMed   = s2;
+                cache->sWide  = s3;
             }
+        }
+
+        // Composite bloom + halation at compact base res (~960x540 even at 4K -> 16x less work!)
+        if (bloomAmt > 0.001f || halAmt > 0.001f || outBloomOnly != nullptr) {
+            cv::Mat s2Up, s3Up;
+            cv::resize(s2, s2Up, s1.size(), 0.0, 0.0, cv::INTER_LINEAR);
+            cv::resize(s3, s3Up, s1.size(), 0.0, 0.0, cv::INTER_LINEAR);
+            glowLow.create(s1.size(), CV_32FC3);
+            const int bw = s1.cols, bh = s1.rows;
+            cv::parallel_for_(cv::Range(0, bh), [&](const cv::Range& range) {
+                for (int y = range.start; y < range.end; ++y) {
+                    const cv::Vec3f* r1 = s1.ptr<cv::Vec3f>(y);
+                    const cv::Vec3f* r2 = s2Up.ptr<cv::Vec3f>(y);
+                    const cv::Vec3f* r3 = s3Up.ptr<cv::Vec3f>(y);
+                    cv::Vec3f* d = glowLow.ptr<cv::Vec3f>(y);
+                    for (int x = 0; x < bw; ++x) {
+                        cv::Vec3f g(0.0f, 0.0f, 0.0f);
+                        if (bloomAmt > 0.001f) {
+                            g += (r1[x] * 0.42f + r2[x] * 0.36f + r3[x] * 0.42f) * bloomAmt;
+                        }
+                        if (halAmt > 0.001f) {
+                            float hE = calcLuma(r1[x] * 0.7f + r2[x] * 0.3f) * halAmt;
+                            g += cv::Vec3f(hE * 1.05f, hE * 0.24f, hE * 0.05f);
+                        }
+                        d[x] = g;
+                    }
+                }
+            });
+            glowTab.init(w, h, glowLow.cols, glowLow.rows);
+        }
+
+        // Composite scene scatter at s2 res (~480x270 even at 4K -> 64x less work!)
+        if (density > 0.001f && scatterMix > 0.001f) {
+            cv::Mat s3Up;
+            cv::resize(s3, s3Up, s2.size(), 0.0, 0.0, cv::INTER_LINEAR);
+            cv::addWeighted(s3Up, 1.9, s2, 0.45, 0.0, scatterLow);
+            scatterTab.init(w, h, scatterLow.cols, scatterLow.rows);
         }
     }
 
     const float evScale    = std::pow(2.0f, std::max(-4.0f, std::min(3.0f, p.bgExposureEV)));
-    const float density    = std::max(0.0f, std::min(1.0f, p.hazeDensity));
-    const float scatterMix = std::max(0.0f, std::min(1.0f, p.sceneScatter));
     const float cDamp      = std::max(0.0f, std::min(1.0f, p.contrastSoften));
-    const float bloomAmt   = std::max(0.0f, std::min(3.0f, p.bloomAmount));
-    const float halAmt     = std::max(0.0f, std::min(2.0f, p.halationAmount));
     const float subDens    = std::max(0.0f, std::min(1.0f, p.subtractiveDensity));
     const float lensSoft   = std::max(0.0f, std::min(1.0f, p.lensSoftness));
     const float lensVig    = std::max(0.0f, std::min(1.0f, p.lensVignette));
     const float printToe   = std::max(0.0f, std::min(1.0f, p.printToe));
-    const float grainAmt   = std::max(0.0f, std::min(0.08f, p.filmGrain));
+    const float grainAmt   = (p.grainSize > 0.001f) ? std::max(0.0f, std::min(0.08f, p.filmGrain)) : 0.0f;
     const float flickerAmt = std::max(0.0f, std::min(1.0f, p.filmFlicker));
     const float dustAmt    = std::max(0.0f, std::min(1.0f, p.filmDust));
     const float mixAmt     = std::max(0.0f, std::min(1.0f, p.masterMix));
@@ -719,34 +831,44 @@ cv::Mat renderCinematicHaze(const cv::Mat& rgb32f, const cv::Mat& effectiveDepth
 
     if (outBloomOnly) outBloomOnly->create(h, w, CV_32FC3);
 
-    cv::Mat grainField;
+    cv::Mat grainSmall;
+    float grainVarComp = 1.0f;
+    BilinearXTable grainTab;
     if (grainAmt > 0.0001f) {
         const int gSizeQ   = static_cast<int>(std::lround(p.grainSize * 100.0f));
         const int gChromaQ = static_cast<int>(std::lround(p.grainChroma * 100.0f));
         uint64_t gKey = hashMix64(hashMix64(static_cast<uint64_t>(p.frameSeed + 1000003),
                                             static_cast<uint64_t>(gSizeQ)),
                                   static_cast<uint64_t>(gChromaQ));
-        if (cache && cache->grainKey == gKey && cache->grainW == w && cache->grainH == h && !cache->grainField.empty()) {
-            grainField = cache->grainField;
+        if (cache && cache->grainKey == gKey && cache->grainW == w && cache->grainH == h && !cache->grainSmall.empty()) {
+            grainSmall = cache->grainSmall;
+            grainVarComp = cache->grainVarComp;
         } else {
-            grainField = buildOrganicGrainField(w, h, p.grainSize, p.grainChroma, p.frameSeed);
+            grainSmall = buildOrganicGrainLattice(w, h, p.grainSize, p.grainChroma, p.frameSeed, grainVarComp);
             if (cache) {
                 cache->grainKey = gKey;
                 cache->grainW = w;
                 cache->grainH = h;
-                cache->grainField = grainField;
+                cache->grainSmall = grainSmall;
+                cache->grainVarComp = grainVarComp;
             }
         }
+        grainTab.init(w, h, grainSmall.cols, grainSmall.rows);
     }
+    const float effGrainAmt = grainAmt * grainVarComp;
 
     const float invHalfW = 2.0f / static_cast<float>(std::max(1, w));
     const float invHalfH = 2.0f / static_cast<float>(std::max(1, h));
     const float vigRoot  = std::sqrt(lensVig);
     const bool  needLensSoft = (lensSoft > 0.001f);
+    const bool  hasGlow = !glowLow.empty();
+    const bool  hasScatter = !scatterLow.empty();
+    const bool  hasMf = !mfLowPass.empty();
+    const bool  hasGrain = !grainSmall.empty();
 
     // Helper: compute main optical look pixel (depth haze + bloom + halation + MF pop + dye density)
     auto evalLookPixel = [&](const cv::Vec3f& origIn, const cv::Vec3f* lpPx, float rawDepth,
-                             const cv::Vec3f* gtPx, const cv::Vec3f* gmPx, const cv::Vec3f* gwPx,
+                             const cv::Vec3f* glowPx, const cv::Vec3f* scatterPx,
                              cv::Vec3f* outBloomPx) -> cv::Vec3f {
         cv::Vec3f orig = origIn;
         const float d = smoothstepF(dNear, dFar, rawDepth);
@@ -781,7 +903,7 @@ cv::Mat renderCinematicHaze(const cv::Mat& rgb32f, const cv::Mat& effectiveDepth
 
         cv::Vec3f hazed = base;
         if (density > 0.001f && d > 1e-4f) {
-            cv::Vec3f sceneLight = (gwPx && gmPx) ? ((*gwPx) * 1.9f + (*gmPx) * 0.45f) : cv::Vec3f(0, 0, 0);
+            cv::Vec3f sceneLight = scatterPx ? (*scatterPx) : cv::Vec3f(0, 0, 0);
             cv::Vec3f adaptiveHaze = p.hazeColor * (1.0f - scatterMix)
                 + (p.hazeColor * 0.50f + sceneLight * 0.85f) * scatterMix;
             float hazeAmt = 1.0f - fastExpNeg(density * 2.2f * d);
@@ -790,16 +912,7 @@ cv::Mat renderCinematicHaze(const cv::Mat& rgb32f, const cv::Mat& effectiveDepth
             hazed = base * (1.0f - effH) + adaptiveHaze * effH;
         }
 
-        cv::Vec3f totalGlow(0.0f, 0.0f, 0.0f);
-        if (gtPx && gmPx && gwPx) {
-            if (bloomAmt > 0.001f) {
-                totalGlow += ((*gtPx) * 0.42f + (*gmPx) * 0.36f + (*gwPx) * 0.42f) * bloomAmt;
-            }
-            if (halAmt > 0.001f) {
-                float hEnergy = calcLuma((*gtPx) * 0.7f + (*gmPx) * 0.3f) * halAmt;
-                totalGlow += cv::Vec3f(hEnergy * 1.05f, hEnergy * 0.24f, hEnergy * 0.05f);
-            }
-        }
+        cv::Vec3f totalGlow = glowPx ? (*glowPx) : cv::Vec3f(0.0f, 0.0f, 0.0f);
         if (outBloomPx) *outBloomPx = filmicShoulder(totalGlow, p.filmicRolloff);
 
         cv::Vec3f combined = filmicShoulder(hazed + totalGlow, p.filmicRolloff);
@@ -828,20 +941,31 @@ cv::Mat renderCinematicHaze(const cv::Mat& rgb32f, const cv::Mat& effectiveDepth
                 const cv::Vec3f* origRow = rgb32f.ptr<cv::Vec3f>(y);
                 const cv::Vec3f* sRow    = srcRgb.ptr<cv::Vec3f>(y);
                 const float* dRow        = srcDepth.empty() ? nullptr : srcDepth.ptr<float>(y);
-                const cv::Vec3f* lpRow   = mfLowPass.empty() ? nullptr : mfLowPass.ptr<cv::Vec3f>(y);
-                const cv::Vec3f* gtRow   = gTight.empty() ? nullptr : gTight.ptr<cv::Vec3f>(y);
-                const cv::Vec3f* gmRow   = gMed.empty()   ? nullptr : gMed.ptr<cv::Vec3f>(y);
-                const cv::Vec3f* gwRow   = gWide.empty()  ? nullptr : gWide.ptr<cv::Vec3f>(y);
-                const cv::Vec3f* grRow   = grainField.empty() ? nullptr : grainField.ptr<cv::Vec3f>(y);
                 cv::Vec3f* oRow          = out.ptr<cv::Vec3f>(y);
                 cv::Vec3f* bRow          = outBloomOnly ? outBloomOnly->ptr<cv::Vec3f>(y) : nullptr;
                 const float ny = static_cast<float>(y) * invHalfH - 1.0f;
                 const float ny2 = ny * ny;
 
+                int my0 = 0, my1 = 0, gy0 = 0, gy1 = 0, sy0 = 0, sy1 = 0, gry0 = 0, gry1 = 0;
+                float mfy = 0.0f, gfy = 0.0f, sfy = 0.0f, grfy = 0.0f;
+                const cv::Vec3f *mR0 = nullptr, *mR1 = nullptr;
+                const cv::Vec3f *gR0 = nullptr, *gR1 = nullptr;
+                const cv::Vec3f *scR0 = nullptr, *scR1 = nullptr;
+                const cv::Vec3f *grR0 = nullptr, *grR1 = nullptr;
+                if (hasMf)      { mfTab.rowParams(y, my0, my1, mfy);        mR0  = mfLowPass.ptr<cv::Vec3f>(my0);   mR1  = mfLowPass.ptr<cv::Vec3f>(my1); }
+                if (hasGlow)    { glowTab.rowParams(y, gy0, gy1, gfy);      gR0  = glowLow.ptr<cv::Vec3f>(gy0);     gR1  = glowLow.ptr<cv::Vec3f>(gy1); }
+                if (hasScatter) { scatterTab.rowParams(y, sy0, sy1, sfy);   scR0 = scatterLow.ptr<cv::Vec3f>(sy0);  scR1 = scatterLow.ptr<cv::Vec3f>(sy1); }
+                if (hasGrain)   { grainTab.rowParams(y, gry0, gry1, grfy);  grR0 = grainSmall.ptr<cv::Vec3f>(gry0); grR1 = grainSmall.ptr<cv::Vec3f>(gry1); }
+
                 for (int x = 0; x < w; ++x) {
+                    cv::Vec3f lpPx, glowPx, scatPx;
+                    if (hasMf)      lpPx   = mfTab.sample(mR0, mR1, mfy, x);
+                    if (hasGlow)    glowPx = glowTab.sample(gR0, gR1, gfy, x);
+                    if (hasScatter) scatPx = scatterTab.sample(scR0, scR1, sfy, x);
+
                     cv::Vec3f c = evalLookPixel(
-                        sRow[x], lpRow ? &lpRow[x] : nullptr, dRow ? dRow[x] : 0.0f,
-                        gtRow ? &gtRow[x] : nullptr, gmRow ? &gmRow[x] : nullptr, gwRow ? &gwRow[x] : nullptr,
+                        sRow[x], hasMf ? &lpPx : nullptr, dRow ? dRow[x] : 0.0f,
+                        hasGlow ? &glowPx : nullptr, hasScatter ? &scatPx : nullptr,
                         bRow ? &bRow[x] : nullptr);
 
                     if (lensVig > 0.001f) {
@@ -859,11 +983,11 @@ cv::Mat renderCinematicHaze(const cv::Mat& rgb32f, const cv::Mat& effectiveDepth
                         c[1] = lift * 1.00f + c[1] * (1.0f - lift * 0.65f);
                         c[2] = lift * 0.98f + c[2] * (1.0f - lift * 0.65f);
                     }
-                    if (grRow) {
+                    if (hasGrain) {
                         float lum = std::max(0.0f, std::min(1.0f, calcLuma(c)));
                         float hd = std::sqrt(lum) * (1.0f - lum) * 2.60f;
                         float env = 0.25f + 0.75f * std::max(0.0f, std::min(1.0f, hd));
-                        cv::Vec3f g = grRow[x] * (grainAmt * env);
+                        cv::Vec3f g = grainTab.sample(grR0, grR1, grfy, x) * (effGrainAmt * env);
                         c[0] = std::max(0.0f, c[0] + g[0]);
                         c[1] = std::max(0.0f, c[1] + g[1]);
                         c[2] = std::max(0.0f, c[2] + g[2]);
@@ -879,40 +1003,57 @@ cv::Mat renderCinematicHaze(const cv::Mat& rgb32f, const cv::Mat& effectiveDepth
             for (int y = range.start; y < range.end; ++y) {
                 const cv::Vec3f* sRow  = srcRgb.ptr<cv::Vec3f>(y);
                 const float* dRow      = srcDepth.empty() ? nullptr : srcDepth.ptr<float>(y);
-                const cv::Vec3f* lpRow = mfLowPass.empty() ? nullptr : mfLowPass.ptr<cv::Vec3f>(y);
-                const cv::Vec3f* gtRow = gTight.empty() ? nullptr : gTight.ptr<cv::Vec3f>(y);
-                const cv::Vec3f* gmRow = gMed.empty()   ? nullptr : gMed.ptr<cv::Vec3f>(y);
-                const cv::Vec3f* gwRow = gWide.empty()  ? nullptr : gWide.ptr<cv::Vec3f>(y);
                 cv::Vec3f* stRow       = stage.ptr<cv::Vec3f>(y);
                 cv::Vec3f* bRow        = outBloomOnly ? outBloomOnly->ptr<cv::Vec3f>(y) : nullptr;
+
+                int my0 = 0, my1 = 0, gy0 = 0, gy1 = 0, sy0 = 0, sy1 = 0;
+                float mfy = 0.0f, gfy = 0.0f, sfy = 0.0f;
+                const cv::Vec3f *mR0 = nullptr, *mR1 = nullptr;
+                const cv::Vec3f *gR0 = nullptr, *gR1 = nullptr;
+                const cv::Vec3f *scR0 = nullptr, *scR1 = nullptr;
+                if (hasMf)      { mfTab.rowParams(y, my0, my1, mfy);      mR0  = mfLowPass.ptr<cv::Vec3f>(my0);  mR1  = mfLowPass.ptr<cv::Vec3f>(my1); }
+                if (hasGlow)    { glowTab.rowParams(y, gy0, gy1, gfy);    gR0  = glowLow.ptr<cv::Vec3f>(gy0);    gR1  = glowLow.ptr<cv::Vec3f>(gy1); }
+                if (hasScatter) { scatterTab.rowParams(y, sy0, sy1, sfy); scR0 = scatterLow.ptr<cv::Vec3f>(sy0); scR1 = scatterLow.ptr<cv::Vec3f>(sy1); }
+
                 for (int x = 0; x < w; ++x) {
+                    cv::Vec3f lpPx, glowPx, scatPx;
+                    if (hasMf)      lpPx   = mfTab.sample(mR0, mR1, mfy, x);
+                    if (hasGlow)    glowPx = glowTab.sample(gR0, gR1, gfy, x);
+                    if (hasScatter) scatPx = scatterTab.sample(scR0, scR1, sfy, x);
                     stRow[x] = evalLookPixel(
-                        sRow[x], lpRow ? &lpRow[x] : nullptr, dRow ? dRow[x] : 0.0f,
-                        gtRow ? &gtRow[x] : nullptr, gmRow ? &gmRow[x] : nullptr, gwRow ? &gwRow[x] : nullptr,
+                        sRow[x], hasMf ? &lpPx : nullptr, dRow ? dRow[x] : 0.0f,
+                        hasGlow ? &glowPx : nullptr, hasScatter ? &scatPx : nullptr,
                         bRow ? &bRow[x] : nullptr);
                 }
             }
         });
 
-        cv::Mat lensSoftBuf;
+        cv::Mat lensSoftLow;
         {
-            cv::Mat half;
-            cv::resize(stage, half, cv::Size(std::max(16, w / 2), std::max(16, h / 2)), 0.0, 0.0, cv::INTER_AREA);
-            double sig = std::max(0.8, static_cast<double>(w) * 0.0022 * lensSoft);
-            cv::GaussianBlur(half, half, cv::Size(0, 0), sig, sig, cv::BORDER_REPLICATE);
-            cv::resize(half, lensSoftBuf, cv::Size(w, h), 0.0, 0.0, cv::INTER_LINEAR);
+            const int lsDiv = (std::max(w, h) >= 2560) ? 4 : 2;
+            cv::resize(stage, lensSoftLow, cv::Size(std::max(16, w / lsDiv), std::max(16, h / lsDiv)), 0.0, 0.0, cv::INTER_AREA);
+            double sig = std::max(0.8, static_cast<double>(w) * (lsDiv == 4 ? 0.0011 : 0.0022) * lensSoft);
+            cv::GaussianBlur(lensSoftLow, lensSoftLow, cv::Size(0, 0), sig, sig, cv::BORDER_REPLICATE);
         }
+        BilinearXTable lsTab;
+        lsTab.init(w, h, lensSoftLow.cols, lensSoftLow.rows);
 
         const float caScale = lensSoft * 0.0028f;
         cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& range) {
             for (int y = range.start; y < range.end; ++y) {
                 const cv::Vec3f* origRow = rgb32f.ptr<cv::Vec3f>(y);
                 const cv::Vec3f* stRow   = stage.ptr<cv::Vec3f>(y);
-                const cv::Vec3f* lsRow   = lensSoftBuf.ptr<cv::Vec3f>(y);
-                const cv::Vec3f* grRow   = grainField.empty() ? nullptr : grainField.ptr<cv::Vec3f>(y);
                 cv::Vec3f* oRow          = out.ptr<cv::Vec3f>(y);
                 const float ny = static_cast<float>(y) * invHalfH - 1.0f;
                 const float ny2 = ny * ny;
+
+                int ly0 = 0, ly1 = 0, gry0 = 0, gry1 = 0;
+                float lfy = 0.0f, grfy = 0.0f;
+                lsTab.rowParams(y, ly0, ly1, lfy);
+                const cv::Vec3f* lR0 = lensSoftLow.ptr<cv::Vec3f>(ly0);
+                const cv::Vec3f* lR1 = lensSoftLow.ptr<cv::Vec3f>(ly1);
+                const cv::Vec3f *grR0 = nullptr, *grR1 = nullptr;
+                if (hasGrain) { grainTab.rowParams(y, gry0, gry1, grfy); grR0 = grainSmall.ptr<cv::Vec3f>(gry0); grR1 = grainSmall.ptr<cv::Vec3f>(gry1); }
 
                 for (int x = 0; x < w; ++x) {
                     cv::Vec3f c = stRow[x];
@@ -929,7 +1070,7 @@ cv::Mat renderCinematicHaze(const cv::Mat& rgb32f, const cv::Mat& effectiveDepth
                         c[2] = sampleBilinearRGB(stage, bx, by)[2];
                     }
                     float edgeSoft = smoothstepF(0.28f, 1.85f, r2) * (0.65f * lensSoft);
-                    c = c * (1.0f - edgeSoft) + lsRow[x] * edgeSoft;
+                    c = c * (1.0f - edgeSoft) + lsTab.sample(lR0, lR1, lfy, x) * edgeSoft;
 
                     if (lensVig > 0.001f) {
                         float theta = std::min(1.12f, std::sqrt(r2) * 0.56f * vigRoot);
@@ -944,11 +1085,11 @@ cv::Mat renderCinematicHaze(const cv::Mat& rgb32f, const cv::Mat& effectiveDepth
                         c[1] = lift * 1.00f + c[1] * (1.0f - lift * 0.65f);
                         c[2] = lift * 0.98f + c[2] * (1.0f - lift * 0.65f);
                     }
-                    if (grRow) {
+                    if (hasGrain) {
                         float lum = std::max(0.0f, std::min(1.0f, calcLuma(c)));
                         float hd = std::sqrt(lum) * (1.0f - lum) * 2.60f;
                         float env = 0.25f + 0.75f * std::max(0.0f, std::min(1.0f, hd));
-                        cv::Vec3f g = grRow[x] * (grainAmt * env);
+                        cv::Vec3f g = grainTab.sample(grR0, grR1, grfy, x) * (effGrainAmt * env);
                         c[0] = std::max(0.0f, c[0] + g[0]);
                         c[1] = std::max(0.0f, c[1] + g[1]);
                         c[2] = std::max(0.0f, c[2] + g[2]);

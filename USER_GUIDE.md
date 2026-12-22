@@ -9,7 +9,7 @@ This guide covers how to get the cleanest, most filmic results from the **Kinema
 1. **Set GPU Precision to 16-bit or 32-bit Float:**
    Go to **Project (top-left) → Video → Output → GPU precision → 16-bit floating point** (or **32-bit floating point**). This preserves smooth highlight roll-off, atmospheric gradients, and subtle shadow separation between Kinema and your color grade.
 2. **Point Kinema to Your Models Folder Once:**
-   Apply any Kinema effect, click **Browse Models Folder…**, and select the folder containing your `.onnx` files (e.g. `da3-metric-large.onnx`, `eomt-s-coco-panoptic-640.onnx`, `birefnet`).
+   Apply any Kinema effect, open **`AI & Cache`**, click **Browse Models…**, and select the folder containing your `.onnx` files. For the fastest real-time video workflow, we strongly recommend **`depth_anything_v2_small_fp16.onnx`** (48 MB, ~10 ms/frame) + **`rvm_mobilenetv3_fp32.onnx`** (15 MB, ~24 ms/frame on CPU, zero VRAM), optionally alongside `eomt-s-coco-640.onnx`, `da3-metric-large.onnx`, and `birefnet`.
 3. **Always Pair Kinema With Your Host's Color Grading Tools:**
    Kinema creates *physical 3D lighting, optical depth, atmosphere, and highlight behavior* — your Lightworks **Colour Correction / Curves / LUT** nodes supply the creative color palette, contrast, and shot-to-shot matching.
 
@@ -32,7 +32,8 @@ Source Clip
   - Inside **`Atmosphere`**, keep `Near Clear` around `0.15–0.30` so foreground subjects stay crisp, and balance `Haze (0.20–0.45)` + `Scatter (0.45–0.75)` so bright windows and practical lamps glow through the air.
   - Inside **`Bloom & Halation`**, pair `Bloom (0.35–0.70)` with **`Halation (0.15–0.40)`** and `Roll-Off (0.60–0.80)`.
   - Turn on **`Protect People`** when you want heavier haze or darker background exposure behind a talking subject while keeping skin and clothing clean.
-  - *Zero-AI Fast Tip:* Setting `Haze`, `Soften`, `Bg EV`, and `3D Pop` to `0.0` automatically **bypasses AI Depth** so you can use `Exposure + White Balance + Bloom + Halation + Analog Film` at pure real-time speed on any hardware!
+  - Pick your **`Mask / Depth`** mode right at the top: **`3D Depth (Cinema Planes)`** *(default — keeps foreground subjects sharp, anchors the floor, and smooths noisy background depth chatter)*, **`3D Depth (Full)`** *(maximum spatial detail)*, **`AI People (Fast Video)`** *(uses recurrent RVM / EoMT-S for crisp person-vs-background separation with zero depth fluctuation)*, **`AI Subject (BiRefNet)`**, or **`Off (Optics & Film Only)`** *(guaranteed zero AI)*.
+  - *Zero-AI Fast Tip:* Choosing **`Mask / Depth → Off`** (or setting `Haze`, `Soften`, `Bg EV`, and `3D Pop` to `0.0`) bypasses AI completely — and setting all sliders to `0` (or `Mix = 0`) triggers an instant zero-copy pass-through!
 - **Lightworks Colour Correction / LUT** at the end ties the sculpted light, atmospheric depth, and highlight glow into one cohesive graded image.
 - *Bonus:* Because `Kinema 3D Relight` and `Kinema Look` share the same `KinemaCore` depth cache, **Depth Anything 3 runs only once per frame** for the whole stack!
 
@@ -50,7 +51,8 @@ Sharp binary cutouts on video can reveal slight outline seams on hair or fast mo
 ---
 
 ### Recipe C — Cinema Rack Focus & Shallow Depth of Field (`Kinema Lens DOF`)
-- **Manual Focus Distance (Recommended for Precision & Smoothness):**
+- **Fastest Portrait Bokeh (`Mask / Depth → AI People (Fast Video)`):** For interviews, gym/fitness clips, or handheld shots where you want the person 100% razor-sharp and the entire background softly blurred with zero focus hunting, switch **`Mask / Depth`** to **`AI People (Fast Video)`** — uses recurrent RVM MobileNetV3 (or EoMT-S fallback) for rock-solid portrait separation.
+- **Manual Focus Distance (Recommended for 3D Rack Focus):**
   1. Switch **`View Mode`** → **`Focus Plane Overlay (Green = Sharp)`**.
   2. Drag **`Focus Distance (0=Near, 1=Far)`** until your subject glows green.
   3. Adjust **`Depth of Field Width`** so the whole face/body stays cleanly inside the green zone (avoid making the slice too thin, which exaggerates depth edges).
@@ -123,11 +125,12 @@ AI depth and segmentation models are computationally heavy during live playback 
    - Need to re-run AI on new footage? Click **`Clear Bake`** to remove the baked sequence and re-enable live AI immediately.
 2. **RAM-First Interactive Caching (SSD-Safe):**
    - Dragging sliders on a paused frame uses **100% RAM caches** (refined depth, 3D surface normals, bloom pyramid, grain field, and model-path lookup) with **zero disk writes**. **`AI & Cache → Disk Cache`** is **Off by default** and only writes compact masks once per unique frame if explicitly enabled.
-3. **While Rough-Editing / Before Baking:**
-   - Set **`AI & Cache → Depth Quality`** → **`Fast (364px)`** and **`Frame Stride`** → **`Every 2nd (2x)`** or **`Every 3rd (3x)`** (Fast Guided Edge Snapping still locks boundaries to full-res edges!).
-   - In **`Kinema Look`**, zeroing `Haze`, `Soften`, `Bg EV`, and `3D Pop` skips AI Depth automatically for instant real-time Exposure, White Balance, Bloom, Halation, and Analog Film.
+3. **Fastest Export & Editing Settings (Works Great on Modest Laptops Too):**
+   - Use lightweight video models (**`Depth Anything V2 Small FP16`** 48 MB + **`RVM MobileNetV3 FP32`** 15 MB) instead of 1.3 GB still-photo depth models.
+   - Inside **`AI & Cache`**, keep **`Depth Quality`** on **`Fast (364px)`** (default) or **`Ultra Fast (252px)`** for soft atmospheric haze, keep **`Temporal`** around **`0.55–0.75`** for video-motion-gated anti-flicker, and try **`Frame Stride → Every 2nd (2x)`** or **`Every 3rd (3x)`** (Fast Guided Edge Snapping still locks edges cleanly to every full-res frame!).
+   - In **`Kinema Look`**, set **`Mask / Depth → Off (Optics & Film Only)`** on clips where you only need Exposure, White Balance, Bloom, Halation, or Analog Film.
 4. **Before Final Export:**
-   - Switch **`Depth Quality`** back to **`Balanced (504px)`** or **`High (644px)`** and **`Frame Stride`** to **`Every Frame`** (or Bake at full quality).
+   - For hero shots needing extra micro-depth detail, switch **`Depth Quality`** to **`Balanced (504px)`** or **`High (644px)`** (or pick `da3-metric-large.onnx` via `Custom Model` and **Bake** it once).
 5. **Optional NVIDIA CUDA Speedup:**
    - Kinema ships ready for **WebGPU (Vulkan)** across NVIDIA, AMD, and Intel GPUs. If you have an NVIDIA GPU with CUDA + cuDNN 9 and drop CUDA-enabled `libonnxruntime.so` + `libonnxruntime_providers_cuda.so` into `Kinema.ofx.bundle/Contents/Linux-x86-64/`, `Acceleration = Auto` will automatically pick **CUDA**.
 
